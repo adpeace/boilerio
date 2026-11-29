@@ -85,8 +85,9 @@ class Monitor(object):
             self._boiler_on_time = when
 
     def boiler_off(self, when):
-        """Signal that the boiler was turned on."""
+        """Signal that the boiler was turned off, abandoning any measurement in progress."""
         self._boiler_on_time = None
+        self._mode = self.CAPTURE_FIRST
 
 class MqttMonitor(Monitor):
     def __init__(self, weather, gradient_callback_fn, warmup_interval_s=600):

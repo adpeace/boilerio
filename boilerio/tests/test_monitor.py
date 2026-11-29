@@ -52,6 +52,17 @@ def test_relay_off_stops_capture(relay):
     assert relay.gradients == []
 
 
+def test_relay_off_mid_capture_restarts_measurement_on_next_cycle(relay):
+    relay.on(0)
+    relay.reading(20, 601)  # Captured, then the boiler turns off before the interval ends.
+    relay.off(700)
+    relay.on(5000)
+    relay.reading(15, 5100)  # Warming up: the old capture must not pair with this reading.
+    relay.reading(15, 5601)
+    relay.reading(18, 9201)
+    assert relay.gradients == [(5, 3.0)]
+
+
 def test_next_relay_cycle_measures_another_gradient(relay):
     relay.on(0)
     relay.reading(20, 601)
