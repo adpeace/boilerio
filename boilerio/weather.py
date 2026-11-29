@@ -4,7 +4,9 @@ import time
 from dataclasses import dataclass
 from datetime import timedelta
 
-from .cached_resource import CachedResource
+import httpx
+
+from .cached_resource import CachedResource, FetchRequest
 
 WEATHER_API_ENDPOINT = 'https://api.openweathermap.org/data/2.5/weather'
 
@@ -39,13 +41,18 @@ def parse_weather(text: str) -> WeatherReading:
 class Weather:
     """Cached weather observations for a fixed location."""
 
-    def __init__(self, apikey: str, location: str,
-                 cache_time: timedelta = timedelta(hours=1), worker=None, clock=time.monotonic):
+    def __init__(self, client: httpx.AsyncClient, apikey: str, location: str,
+                 cache_time: timedelta = timedelta(hours=1), clock=time.monotonic):
+        # The client must not carry BoilerIO credentials.
         self._resource = CachedResource(
-            WEATHER_API_ENDPOINT, parse_weather,
-            params={'q': location, 'apikey': apikey, 'units': 'metric'},
-            update_interval=cache_time, worker=worker, clock=clock)
+            FetchRequest(client, WEATHER_API_ENDPOINT, parse_weather,
+                         params={'q': location, 'apikey': apikey, 'units': 'metric'}),
+            update_interval=cache_time, clock=clock)
 
-    def get_weather(self, deadline: float | None = None) -> WeatherReading | None:
-        """Return the latest reading, optionally waiting until the monotonic deadline."""
-        return self._resource.get(deadline)
+    async def get_weather(self, deadline: float | None = None) -> WeatherReading | None:
+        """Return the latest reading, optionally waiting until the deadline in clock seconds."""
+        return await self._resource.get(deadline)
+
+    def latest(self) -> WeatherReading | None:
+        """Return the cached reading without waiting, refreshing it in the background when due."""
+        return self._resource.latest()

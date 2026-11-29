@@ -30,15 +30,10 @@ class EmonTHSensor(object):
         self.locator = locator
         self._callbacks = []
 
-    def register_mqtt_callbacks(self, mqttc):
-        logger.debug("Registering callback for %d at %s" %
-                     (self.sensor_id, self.locator))
-        mqttc.message_callback_add(self.locator, self._temp_callback)
-
     def add_callback(self, cb):
         self._callbacks.append(cb)
 
-    def _temp_callback(self, client, userdata, msg):
+    def handle_message(self, msg):
         """Handle MQTT message from emon."""
         try:
             if self.locator != msg.topic:

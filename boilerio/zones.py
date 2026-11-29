@@ -1,14 +1,13 @@
-from concurrent.futures import Future
+import asyncio
 from datetime import timedelta
 import json
 import logging
 import math
-from queue import Full
 import time
-import requests
 
-from .background import JobSubmitter
-from .cached_resource import CachedResource
+import httpx
+
+from .cached_resource import CachedResource, FetchRequest
 from .weather import WeatherReading
 
 logging.basicConfig()
@@ -32,26 +31,21 @@ class ZoneController(object):
 
     STATE_REPORT_RETRY_INTERVAL = timedelta(minutes=1)
 
-    def __init__(self, zone, boiler, sensor, thermostat_obj, backend_url,
-                 auth, weather, upload_worker: JobSubmitter,
-                 gradient_table_update_frequency=timedelta(hours=1),
-                 gradient_table_cache_path=None, fetch_worker=None,
-                 clock=time.monotonic):
+    def __init__(self, zone, sensor, thermostat_obj, backend: httpx.AsyncClient,
+                 weather, gradient_table_update_frequency=timedelta(hours=1),
+                 gradient_table_cache_path=None, clock=time.monotonic):
         """Initialize a zone controller.
 
         Note that the weather is updated on each iteration so the weather
         object needs to do caching to avoid frequent API calls."""
         self.zone = zone
         self._last_reported_state = None
-        self._pending_report = None
-        self._upload_worker = upload_worker
+        self._report: asyncio.Task | None = None
         self.clock = clock
-        self.boiler = boiler
         self.thermostat = thermostat_obj
         self.thermostat.set_state_change_callback(self.thermostat_state_callback)
         self._sensor = sensor
-        self.backend_url = backend_url
-        self.scheduler_auth = auth
+        self.backend = backend
 
         self.reported_state = {
                 'time_to_target': None,
@@ -62,13 +56,12 @@ class ZoneController(object):
                 'dutycycle': None,
                 'target_overridden': None,
                 }
-        # Only the control thread updates reporting state and upload acknowledgments.
         self._next_state_report_attempt = None
         self.gradient_table = []
         self._gradient_resource = CachedResource(
-            backend_url + '/zones/%d/gradients' % zone.zone_id, parse_gradient_table,
-            auth=auth, cache_path=gradient_table_cache_path,
-            update_interval=gradient_table_update_frequency, worker=fetch_worker, clock=clock)
+            FetchRequest(backend, f'/zones/{zone.zone_id}/gradients', parse_gradient_table),
+            cache_path=gradient_table_cache_path,
+            update_interval=gradient_table_update_frequency, clock=clock)
         self.weather = weather
 
     def thermostat_state_callback(self, new_state, dutycycle):
@@ -118,48 +111,26 @@ class ZoneController(object):
             return timedelta(hours=(amount_to_heat / match['gradient']))
 
     def report_updated_state(self, tick: float) -> None:
-        """Process pending upload results and report changed zone state."""
-        if self._pending_report is not None:
-            state, result = self._pending_report
-            if not result.done():
-                return
-            self._pending_report = None
-            success, completed_at = result.result()
-            self._record_report_result(state, success, completed_at)
+        """Start reporting changed zone state, unless a report is in progress."""
+        if self._report is None and self._should_report_state(tick):
+            self._report = asyncio.create_task(self._report_state(self.reported_state.copy()))
 
-        if not self._should_report_state(tick):
-            return
-        state = self.reported_state.copy()
-        result = Future()
-
-        def upload():
-            success = False
-            try:
-                success = self._post_state(state)
-            finally:
-                # Publish completion without modifying controller state.
-                result.set_result((success, self.clock()))
-
+    async def _report_state(self, state) -> None:
         try:
-            self._upload_worker.submit(self, upload)
-        except Full:
-            logger.warning('Zone state upload queue full for zone %d', self.zone.zone_id)
-        else:
-            self._pending_report = (state, result)
+            if await self._post_state(state):
+                self._last_reported_state = state
+                self._next_state_report_attempt = None
+            else:
+                self._next_state_report_attempt = (
+                    self.clock() + self.STATE_REPORT_RETRY_INTERVAL.total_seconds())
+        finally:
+            self._report = None
 
-    def _record_report_result(self, state, success: bool, completed_at: float) -> None:
-        if success:
-            self._last_reported_state = state
-            self._next_state_report_attempt = None
-        else:
-            self._next_state_report_attempt = completed_at + self.STATE_REPORT_RETRY_INTERVAL.total_seconds()
-
-    def _post_state(self, state) -> bool:
-        url = self.backend_url + '/zones/%d/reported_state' % self.zone.zone_id
+    async def _post_state(self, state) -> bool:
+        url = f'/zones/{self.zone.zone_id}/reported_state'
         try:
-            r = requests.post(url, auth=self.scheduler_auth,
-                timeout=10, json=state, headers={'X-Requested-With': 'device'})
-        except requests.exceptions.RequestException as e:
+            r = await self.backend.post(url, json=state)
+        except httpx.HTTPError as e:
             logger.error("Couldn't update state (zone %d, url %s): %s",
                          self.zone.zone_id, url, type(e).__name__)
             return False
@@ -172,7 +143,7 @@ class ZoneController(object):
                     self.zone.zone_id, url, state)
             return False
 
-    def iteration(self, scheduler, now, tick, fetch_deadline: float | None = None):
+    async def iteration(self, scheduler, now, tick, fetch_deadline: float | None = None):
         """Update zone control and reports, waiting for fresh data until fetch_deadline."""
         # Update target temperature by polling scheduler
         target = scheduler.target(now, self.zone.zone_id)
@@ -188,7 +159,7 @@ class ZoneController(object):
             self._update_state(target=target)
 
         # Update gradient table:
-        table = self._gradient_resource.get(fetch_deadline)
+        table = await self._gradient_resource.get(fetch_deadline)
         if table is not None:
             self.gradient_table = table
 
@@ -196,7 +167,7 @@ class ZoneController(object):
         self.thermostat.interval_elapsed(tick)
 
         # Update weather:
-        current_weather = self.weather.get_weather(fetch_deadline)
+        current_weather = await self.weather.get_weather(fetch_deadline)
         time_to_target = self.get_time_to_target(current_weather)
         self._update_state(
             current_outside_temp=(current_weather.temperature
@@ -204,5 +175,4 @@ class ZoneController(object):
             time_to_target=(time_to_target.total_seconds()
                             if time_to_target is not None else None))
 
-        # Collect upload results even if local state has reverted to its last acknowledgment.
         self.report_updated_state(tick)

@@ -1,150 +1,141 @@
 from ..update_sensor import TempSensorUpdater
 from .. import tempsensor
-from ..tempsensor import EmonTHSensor, SensorReading
+from ..tempsensor import EmonTHSensor
+import asyncio
 from unittest.mock import MagicMock
-from datetime import datetime, timezone
-import requests_mock
+from datetime import datetime
+import httpx
 import json
-from .http_helpers import InlineWorker
+import pytest
+from .http_helpers import FakeHttp
 
-class MockSensor:
-    def __init__(self):
-        self.reading = None
-        self.callback = None
-        self.sensor_id = 1
-
-    def add_callback(self, callback):
-        self.callback = callback
-
-    def update(self, when, temp, humidity):
-        self.reading = SensorReading(when, temp, humidity, 0)
-        self.callback(self)
-
-def test_adding_sensor_register_a_callback():
-    # Given: a TempSensorUpdator and sensor
-    sensor = MagicMock()
-    updater = TempSensorUpdater('http://foo/', None, InlineWorker())
-
-    # When: adding the sensor to the updater
-    updater.add_sensor(sensor)
-
-    # Then: a callback for updates is registered
-    assert sensor.add_callback.called
-
-def test_sensor_update_causes_updates_to_be_published():
-    # Given: a TempSensorUpdator and mock sensor
-    updater = TempSensorUpdater('http://foo', None, InlineWorker())
-    sensor = MockSensor()
-    updater.add_sensor(sensor)
-
-    # When: the temperature changes
-    with requests_mock.Mocker() as m:
-        m.post('http://foo/sensor/1/readings', status_code=200)
-        sensor.update(datetime.now(timezone.utc), 15.0, 50.0)
-
-        # Then: the update is posted to the backend
-        assert m.call_count == 2
-
-def test_sensor_update_doesnt_leak_exception_on_failed_post():
-    # Given: a TempSensorUpdator and mock sensor
-    updater = TempSensorUpdater('http://foo', None, InlineWorker())
-    sensor = MockSensor()
-    updater.add_sensor(sensor)
-
-    # When: the temperature changes
-    with requests_mock.Mocker() as m:
-        m.post('http://foo/sensor/1/readings', status_code=401)
-        sensor.update(datetime.now(timezone.utc), 15.0, 50.0)
-
-        # Then: the update is posted to the backend
-        assert m.called
+@pytest.fixture
+def http():
+    return FakeHttp()
 
 
-def test_sensor_upload_keeps_offset_and_microseconds():
-    updater = TempSensorUpdater('http://foo', None, InlineWorker())
+@pytest.fixture
+def updater(http):
+    return TempSensorUpdater(http.client(base_url='http://foo'))
+
+
+async def test_sensor_upload_keeps_offset_and_microseconds(http, updater):
     when = datetime.fromisoformat('2026-07-01T12:34:56.123456+01:00')
-    with requests_mock.Mocker() as m:
-        m.post('http://foo/sensor/1/readings', status_code=200)
-        updater._publish_updated_value('http://foo/sensor/1/readings', 'temperature', when, 20)
-        assert m.last_request.json()['when'] == '2026-07-01T12:34:56.123456+01:00'
+    http.post('http://foo/sensor/1/readings', status_code=200)
+    await updater._publish_updated_value(1, 'temperature', when, 20)
+    assert json.loads(http.last_request.content)['when'] == '2026-07-01T12:34:56.123456+01:00'
 
 
 def report(sensor, **changes):
     data = {'temperature': '18.59', 'humidity': '67.8', 'battery': '1.2', **changes}
-    sensor._temp_callback(None, None, MagicMock(topic=sensor.locator, payload=json.dumps(data)))
+    sensor.handle_message(MagicMock(topic=sensor.locator, payload=json.dumps(data)))
 
 
-def test_unchanged_reports_make_no_api_calls_until_fifteen_minutes(monkeypatch):
+def bodies(http):
+    return [json.loads(request.content) for request in http.requests]
+
+
+async def test_unchanged_reports_make_no_api_calls_until_fifteen_minutes(monkeypatch, http, updater):
     tick = [0]
     monkeypatch.setattr(tempsensor.time, 'monotonic', lambda: tick[0])
     sensor = EmonTHSensor(5, 'emon_sensors/emonth5')
-    updater = TempSensorUpdater('http://foo', None, InlineWorker())
     updater.add_sensor(sensor)
-    with requests_mock.Mocker() as requests:
-        requests.post('http://foo/sensor/5/readings', status_code=200)
-        report(sensor)
-        tick[0] = 60
-        report(sensor)
-        tick[0] = 899
-        report(sensor)
-        assert requests.call_count == 3
-        tick[0] = 900
-        report(sensor)
-        tick[0] = 901
-        report(sensor, battery='1.1')
-        tick[0] = 902
-        report(sensor, battery='1.1')
+    http.post('http://foo/sensor/5/readings', status_code=200)
 
-        bodies = [request.json() for request in requests.request_history]
-        assert [body['metric_type'] for body in bodies] == [
-            'temperature', 'humidity', 'battery_voltage',
-            'temperature', 'humidity', 'battery_voltage', 'battery_voltage',
-        ]
-        assert bodies[-2]['value'] == 1.2
-        assert bodies[-1]['value'] == 1.1
-        assert datetime.fromisoformat(bodies[-1]['when']).utcoffset().total_seconds() == 0
+    async def report_at(seconds, **changes):
+        tick[0] = seconds
+        report(sensor, **changes)
+        await updater.uploads.wait_idle()
+
+    await report_at(0)
+    await report_at(60)
+    await report_at(899)
+    assert http.call_count == 3
+    await report_at(900)
+    await report_at(901, battery='1.1')
+    await report_at(902, battery='1.1')
+
+    sent = bodies(http)
+    assert [body['metric_type'] for body in sent] == [
+        'temperature', 'humidity', 'battery_voltage',
+        'temperature', 'humidity', 'battery_voltage', 'battery_voltage',
+    ]
+    assert sent[-2]['value'] == 1.2
+    assert sent[-1]['value'] == 1.1
+    assert datetime.fromisoformat(sent[-1]['when']).utcoffset().total_seconds() == 0
 
 
-def test_only_changed_metrics_are_uploaded():
+async def test_only_changed_metrics_are_uploaded(http, updater):
     sensor = EmonTHSensor(5, 'emon_sensors/emonth5')
-    TempSensorUpdater('http://foo', None, InlineWorker()).add_sensor(sensor)
-    with requests_mock.Mocker() as requests:
-        requests.post('http://foo/sensor/5/readings', status_code=200)
-        report(sensor)
-        report(sensor, temperature='19')
-        report(sensor, temperature='19', humidity='68')
-        report(sensor, temperature='19', humidity='68', battery='1.1')
-        report(sensor, temperature='19', humidity='68', battery='1.1')
-        assert [request.json()['metric_type'] for request in requests.request_history] == [
-            'temperature', 'humidity', 'battery_voltage', 'temperature', 'humidity', 'battery_voltage',
-        ]
+    updater.add_sensor(sensor)
+    http.post('http://foo/sensor/5/readings', status_code=200)
+    for changes in ({}, {'temperature': '19'}, {'temperature': '19', 'humidity': '68'},
+                    {'temperature': '19', 'humidity': '68', 'battery': '1.1'},
+                    {'temperature': '19', 'humidity': '68', 'battery': '1.1'}):
+        report(sensor, **changes)
+        await updater.uploads.wait_idle()
+    assert [body['metric_type'] for body in bodies(http)] == [
+        'temperature', 'humidity', 'battery_voltage', 'temperature', 'humidity', 'battery_voltage',
+    ]
 
 
-def test_failed_metric_is_retried_without_reposting_successful_metrics():
+async def test_failed_metric_is_retried_without_reposting_successful_metrics(http, updater):
     sensor = EmonTHSensor(5, 'emon_sensors/emonth5')
-    TempSensorUpdater('http://foo', None, InlineWorker()).add_sensor(sensor)
-    with requests_mock.Mocker() as requests:
-        requests.post('http://foo/sensor/5/readings', [
-            {'status_code': 200}, {'status_code': 200}, {'status_code': 503}, {'status_code': 200},
-        ])
-        report(sensor)
-        assert [request.json()['metric_type'] for request in requests.request_history] == [
-            'temperature', 'humidity', 'battery_voltage',
-        ]
-        # The failed voltage upload must be retried, even when unchanged.
-        report(sensor)
-        assert requests.call_count == 4
-        assert requests.last_request.json()['metric_type'] == 'battery_voltage'
+    updater.add_sensor(sensor)
+    voltage_posts = []
+
+    def respond(request):
+        if json.loads(request.content)['metric_type'] == 'battery_voltage':
+            voltage_posts.append(request)
+            return httpx.Response(503 if len(voltage_posts) == 1 else 200)
+        return httpx.Response(200)
+
+    http.post('http://foo/sensor/5/readings', respond)
+    report(sensor)
+    await updater.uploads.wait_idle()
+    assert http.call_count == 3
+    # The failed voltage upload must be retried, even when unchanged.
+    report(sensor)
+    await updater.uploads.wait_idle()
+    assert http.call_count == 4
+    assert len(voltage_posts) == 2
 
 
-def test_reporting_interval_is_per_sensor():
-    updater = TempSensorUpdater('http://foo', None, InlineWorker())
-    with requests_mock.Mocker() as requests:
-        requests.post('http://foo/sensor/5/readings', status_code=200)
-        requests.post('http://foo/sensor/6/readings', status_code=200)
-        for sensor_id in (5, 6):
-            sensor = EmonTHSensor(sensor_id, f'emon_sensors/emonth{sensor_id}')
-            updater.add_sensor(sensor)
-            report(sensor)
-            report(sensor)
-        assert requests.call_count == 6
+async def test_reporting_interval_is_per_sensor(http, updater):
+    http.post('http://foo/sensor/5/readings', status_code=200)
+    http.post('http://foo/sensor/6/readings', status_code=200)
+    for sensor_id in (5, 6):
+        sensor = EmonTHSensor(sensor_id, f'emon_sensors/emonth{sensor_id}')
+        updater.add_sensor(sensor)
+        report(sensor)
+        report(sensor)
+    await updater.uploads.wait_idle()
+    assert http.call_count == 6
+
+
+async def test_sensor_uploads_coalesce_and_keep_original_timestamps(http, updater):
+    sensor = EmonTHSensor(2, 'sensors/2')
+    updater.add_sensor(sensor)
+    started, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def post(request):
+        body = json.loads(request.content)
+        if body['metric_type'] == 'temperature':
+            sent.append(body)
+            if len(sent) == 1:
+                started.set()
+                await release.wait()
+        return httpx.Response(200)
+
+    http.post('http://foo/sensor/2/readings', post)
+    report(sensor, temperature=18)
+    await asyncio.wait_for(started.wait(), 1)
+    report(sensor, temperature=19)
+    report(sensor, temperature=20)
+    when = sensor.reading.when.isoformat()
+    release.set()
+    await updater.uploads.wait_idle()
+
+    assert [body['value'] for body in sent] == [18, 20]
+    assert sent[-1]['when'] == when

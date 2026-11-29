@@ -1,10 +1,10 @@
 import json
+import time
 
 import pytest
-import requests_mock
 
 from boilerio import weather
-from .http_helpers import InlineWorker
+from .http_helpers import FakeHttp
 
 
 RESPONSE = {
@@ -14,15 +14,14 @@ RESPONSE = {
 READING = weather.WeatherReading(9.42, 76.0, 1546243745, 1546271815)
 
 
-def test_weather_parses_reading_and_sends_query_parameters():
-    service = weather.Weather('apikey', 'Girton,GB', worker=InlineWorker())
-    with requests_mock.Mocker() as http:
-        http.get(weather.WEATHER_API_ENDPOINT, json=RESPONSE)
-        assert service.get_weather() == READING
-        assert http.last_request.qs == {
-            'q': ['girton,gb'], 'apikey': ['apikey'], 'units': ['metric'],
-        }
-        assert http.last_request.timeout == 10
+async def test_weather_parses_reading_and_sends_query_parameters():
+    http = FakeHttp()
+    service = weather.Weather(http.client(), 'apikey', 'Girton,GB')
+    http.get(weather.WEATHER_API_ENDPOINT, json=RESPONSE)
+    assert await service.get_weather(time.monotonic() + 5) == READING
+    assert dict(http.last_request.url.params) == {
+        'q': 'Girton,GB', 'apikey': 'apikey', 'units': 'metric',
+    }
 
 
 @pytest.mark.parametrize('section,field,value', [

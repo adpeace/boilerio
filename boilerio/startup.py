@@ -1,13 +1,15 @@
 """Startup configuration parsing, validation, and cache recovery."""
 
+import asyncio
 from dataclasses import dataclass
 import json
 import logging
 from pathlib import Path
-import time
 from zoneinfo import ZoneInfo
 
-from .cached_resource import FetchRequest, fetch_startup, write_backup, log_backup_file_age
+import httpx
+
+from .cached_resource import FetchRequest, fetch, write_backup, log_backup_file_age
 from .backend.model import Zone
 from .tempsensor import EmonTHSensor
 
@@ -83,28 +85,30 @@ class Configuration:
         })
 
 
-def load_configuration(url, auth, deadline, cache_path, clock=time.monotonic) -> Configuration:
+async def load_configuration(client: httpx.AsyncClient, timeout: float, cache_path) -> Configuration:
     """Load a complete online configuration, falling back to the saved snapshot.
 
     Save successful refreshes atomically. Ignore partial or invalid refreshes
     and leave the snapshot unchanged. Raise ValueError if neither source is valid.
     """
     cache_path = Path(cache_path)
-    fetch_requests = {
-        'timezone': FetchRequest(url + '/system', lambda text: parse_timezone(json.loads(text)), auth=auth),
-        'sensors': FetchRequest(url + '/sensor/', lambda text: parse_sensors(json.loads(text)), auth=auth),
-        'zones': FetchRequest(url + '/zones', lambda text: parse_zones(json.loads(text)), auth=auth),
-    }
-    results = fetch_startup(fetch_requests, deadline, clock)
-    fresh = {name: result.value for name, result in results.items() if result.success}
-    if len(fresh) == len(fetch_requests):
-        try:
-            configuration = Configuration(**fresh)
-        except ValueError as error:
-            logger.warning('Online configuration is incompatible: %s', error)
-        else:
-            write_backup(cache_path, configuration.to_json())
-            return configuration
+    try:
+        async with asyncio.timeout(timeout):
+            results = await asyncio.gather(
+                fetch(FetchRequest(client, '/system', lambda text: parse_timezone(json.loads(text)))),
+                fetch(FetchRequest(client, '/sensor/', lambda text: parse_sensors(json.loads(text)))),
+                fetch(FetchRequest(client, '/zones', lambda text: parse_zones(json.loads(text)))))
+    except TimeoutError:
+        logger.warning('Timed out loading online configuration')
+    else:
+        if all(result.success for result in results):
+            try:
+                configuration = Configuration(*(result.value for result in results))
+            except ValueError as error:
+                logger.warning('Online configuration is incompatible: %s', error)
+            else:
+                write_backup(cache_path, configuration.to_json())
+                return configuration
 
     try:
         configuration = Configuration.from_json(cache_path.read_text())

@@ -1,78 +1,53 @@
-"""Worker threads for bounded job queues with per-key coalescing."""
+"""Event-loop helpers: per-key background jobs and MQTT message callbacks."""
 
-from collections import OrderedDict
-from collections.abc import Callable, Hashable
+import asyncio
+from collections.abc import Awaitable, Callable, Hashable
 import logging
-from queue import Full
-from threading import Condition, Thread
-from typing import Protocol
+from typing import Any
 
 
 logger = logging.getLogger(__name__)
 
-
-class JobSubmitter(Protocol):
-    """An object that accepts keyed jobs for execution."""
-
-    def submit(self, key: Hashable, job: Callable[[], None]) -> None: ...
+Job = Callable[[], Awaitable[None]]
 
 
-class WorkerPool:
-    """A bounded pool of worker threads that runs one job per key at a time."""
+class KeyedJobs:
+    """Run at most one job per key; a job submitted while its key is busy replaces any queued job."""
 
-    def __init__(self, workers=2, max_pending=256, name='http'):
-        self._condition = Condition()
-        self._pending = OrderedDict()
-        self._running = set()
-        self._closed = False
-        self._max_pending = max_pending
-        # Daemon threads let the process exit even if a remote peer is stuck.
-        for index in range(workers):
-            Thread(target=self._run, name=f'{name}-{index}', daemon=True).start()
+    def __init__(self) -> None:
+        self._running: dict[Hashable, asyncio.Task[None]] = {}
+        self._queued: dict[Hashable, Job] = {}
 
-    def submit(self, key: Hashable, job: Callable[[], None]) -> None:
-        """Queue a job, replacing any queued job with the same key.
+    def submit(self, key: Hashable, job: Job) -> None:
+        """Start job now if key is idle; otherwise queue it to run when key's current job finishes.
 
-        Raise queue.Full if the queue has no room for a new key, or RuntimeError
-        if the pool has been closed.
+        Only the latest queued job per key is kept, so a newer submission replaces an older
+        one that hasn't started yet.
         """
-        # Callers retain pending state when the queue cannot accept their job.
-        with self._condition:
-            if self._closed:
-                raise RuntimeError('Worker pool is closed')
-            if key not in self._pending and len(self._pending) >= self._max_pending:
-                raise Full('Background work queue is full')
-            self._pending[key] = job
-            self._condition.notify_all()
+        if key in self._running:
+            self._queued[key] = job
+        else:
+            self._running[key] = asyncio.create_task(self._run(key, job))
 
-    def _run(self):
-        while True:
-            with self._condition:
-                self._condition.wait_for(lambda: self._closed or any(
-                    key not in self._running for key in self._pending))
-                if self._closed:
-                    return
-                key = next(key for key in self._pending if key not in self._running)
-                job = self._pending.pop(key)
-                self._running.add(key)
-            try:
-                job()
-            except Exception:
-                logger.exception('Unexpected error in background work')
-            finally:
-                with self._condition:
-                    self._running.remove(key)
-                    self._condition.notify_all()
+    async def _run(self, key: Hashable, job: Job | None) -> None:
+        try:
+            while job is not None:
+                try:
+                    await job()
+                except Exception:
+                    logger.exception('Unexpected error in background work')
+                job = self._queued.pop(key, None)
+        finally:
+            del self._running[key]
 
-    def wait_idle(self, timeout):
-        """Wait up to timeout seconds for all jobs to finish; return whether idle."""
-        with self._condition:
-            return self._condition.wait_for(
-                lambda: not self._pending and not self._running, timeout)
+    async def wait_idle(self) -> None:
+        """Wait for all running and queued jobs to finish."""
+        while self._running:
+            await asyncio.wait(list(self._running.values()))
 
-    def close(self):
-        """Stop accepting jobs and discard queued work without waiting for running jobs."""
-        with self._condition:
-            self._closed = True
-            self._pending.clear()
-            self._condition.notify_all()
+
+def add_message_callback(mqttc, topic: str, callback: Callable[[Any], None]) -> None:
+    """Call callback(message) for messages on topic, on the running event loop rather than paho's thread."""
+    loop = asyncio.get_running_loop()
+    mqttc.message_callback_add(
+        topic, lambda client, userdata, message: loop.call_soon_threadsafe(callback, message))

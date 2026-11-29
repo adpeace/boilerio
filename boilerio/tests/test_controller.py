@@ -4,18 +4,20 @@
 from datetime import time, datetime, timedelta, timezone
 import json
 from zoneinfo import ZoneInfo
-from unittest.mock import Mock
+from configparser import RawConfigParser
+from unittest.mock import AsyncMock, Mock, call
 
 from .. import controller as controller_module
 from ..backend import model
-import requests_mock
 import pytest
 
-from .http_helpers import Clock, InlineWorker, iterate_at
+from .http_helpers import Clock, FakeHttp, iterate_at
+from ..weather import WEATHER_API_ENDPOINT
 
 
-def make_controller(*args, **kwargs):
-    return controller_module.AllZoneController(*args, fetch_worker=InlineWorker(), clock=Clock(), **kwargs)
+def make_controller(http, *args, **kwargs):
+    return controller_module.AllZoneController(
+        http.client(base_url='https://scheduler/api'), *args, clock=Clock(), **kwargs)
 
 
 LONDON = ZoneInfo("Europe/London")
@@ -42,53 +44,54 @@ EMPTY_SCHEDULE_RESPONSE = """{
 # Scheduler tests
 #
 
-def test_zones_wait_until_a_schedule_is_available():
-    zone = Mock()
-    controller = make_controller('https://scheduler/api', None, [zone], LONDON)
-    with requests_mock.Mocker() as http:
-        http.get('https://scheduler/api/schedule', status_code=503)
-        iterate_at(controller, None, 0)
-        zone.iteration.assert_not_called()
-
-        http.get('https://scheduler/api/schedule', text=EMPTY_SCHEDULE_RESPONSE)
-        iterate_at(controller, None, 60)
-        zone.iteration.assert_called_once_with(controller.scheduler, None, 60, 65)
+@pytest.fixture
+def http():
+    return FakeHttp()
 
 
-def test_invalid_schedule_refresh_keeps_last_policy_in_control():
-    zone = Mock()
-    controller = make_controller('https://scheduler/api', None, [zone], LONDON)
-    with requests_mock.Mocker() as http:
-        http.get('https://scheduler/api/schedule', text=EMPTY_SCHEDULE_RESPONSE)
-        iterate_at(controller, None, 0)
-        last_policy = controller.scheduler
-        zone.reset_mock()
+async def test_zones_wait_until_a_schedule_is_available(http):
+    zone = Mock(iteration=AsyncMock())
+    controller = make_controller(http, [zone], LONDON)
+    http.get('https://scheduler/api/schedule', status_code=503)
+    await iterate_at(controller, None, 0)
+    zone.iteration.assert_not_called()
 
-        http.get('https://scheduler/api/schedule', json={'schedule': None, 'target_override': []})
-        iterate_at(controller, None, 60)
-        zone.iteration.assert_called_once_with(last_policy, None, 60, 65)
+    http.get('https://scheduler/api/schedule', text=EMPTY_SCHEDULE_RESPONSE)
+    await iterate_at(controller, None, 60)
+    zone.iteration.assert_called_once_with(controller.scheduler, None, 60, 65)
 
 
-def test_offline_schedule_startup_preserves_override_expiry(tmp_path):
+async def test_invalid_schedule_refresh_keeps_last_policy_in_control(http):
+    zone = Mock(iteration=AsyncMock())
+    controller = make_controller(http, [zone], LONDON)
+    http.get('https://scheduler/api/schedule', text=EMPTY_SCHEDULE_RESPONSE)
+    await iterate_at(controller, None, 0)
+    last_policy = controller.scheduler
+    zone.reset_mock()
+
+    http.get('https://scheduler/api/schedule', json={'schedule': None, 'target_override': []})
+    await iterate_at(controller, None, 60)
+    zone.iteration.assert_called_once_with(last_policy, None, 60, 65)
+
+
+async def test_offline_schedule_startup_preserves_override_expiry(http, tmp_path):
     cache = tmp_path / 'schedule'
     cache.write_text(json.dumps({
         'schedule': {'0': [{'when': '00:00', 'zones': [{'zone': 1, 'temp': 18}]}]},
         'target_override': [{'zone': 1, 'temp': 23, 'until': '2026-11-02T12:00:00+00:00'}],
     }))
-    zone = Mock()
-    controller = make_controller(
-        'https://scheduler/api', None, [zone], LONDON, schedule_cache_path=cache)
+    zone = Mock(iteration=AsyncMock())
+    controller = make_controller(http, [zone], LONDON, schedule_cache_path=cache)
     controller._schedule_resource.load_backup()
-    with requests_mock.Mocker() as http:
-        http.get('https://scheduler/api/schedule', status_code=500)
-        before = instant(2026, 11, 2, 11, 59, 59)
-        iterate_at(controller, before, 0)
-        assert controller.scheduler.target(before, 1) == 23
-        after = before + timedelta(seconds=1)
-        iterate_at(controller, after, 1)
-        assert controller.scheduler.target(after, 1) == 18
-        assert http.call_count == 1
-        zone.iteration.assert_called_with(controller.scheduler, after, 1, 1 + controller.FETCH_WAIT_SECONDS)
+    http.get('https://scheduler/api/schedule', status_code=500)
+    before = instant(2026, 11, 2, 11, 59, 59)
+    await iterate_at(controller, before, 0)
+    assert controller.scheduler.target(before, 1) == 23
+    after = before + timedelta(seconds=1)
+    await iterate_at(controller, after, 1)
+    assert controller.scheduler.target(after, 1) == 18
+    assert http.call_count == 1
+    zone.iteration.assert_called_with(controller.scheduler, after, 1, 1 + controller.FETCH_WAIT_SECONDS)
 
 
 #
@@ -262,3 +265,45 @@ def test_override_expiry_with_shared_named_timezone_during_repeated_hour():
     # The first 01:45 has already passed by the second 01:15.
     assert not policy.target_overridden(now, 1)
     assert policy.target(now, 1) is None
+
+
+async def test_build_controller_pairs_each_zone_with_its_own_sensor(http, tmp_path):
+    base = 'http://scheduler'
+    http.get(base + '/system', json={'timezone': 'UTC'})
+    http.get(base + '/sensor/', json=[{'sensor_id': 2, 'locator': 'sensors/2'},
+                                      {'sensor_id': 3, 'locator': 'sensors/3'}])
+    http.get(base + '/zones', json=[
+        {'zone_id': 1, 'name': 'A', 'boiler_relay': '0x1', 'sensor_id': 3},
+        {'zone_id': 2, 'name': 'B', 'boiler_relay': '0x2', 'sensor_id': 2}])
+    http.get(base + '/schedule', status_code=503)
+    http.get(base + '/zones/1/gradients', status_code=503)
+    http.get(base + '/zones/2/gradients', status_code=503)
+    http.get(WEATHER_API_ENDPOINT, status_code=503)
+    conf = RawConfigParser()
+    conf.read_dict({'heating': {'demand_request_topic': 'demand'},
+                    'weather': {'apikey': 'key', 'location': 'London,UK'}})
+    mqtt = Mock()
+    # No cached state is available, so startup refreshes are allowed to fail.
+    controller, sensors = await controller_module.build_controller(
+        conf, http.client(base_url=base), http.client(), mqtt,
+        cache_dir=tmp_path, startup_timeout=1, clock=Clock())
+
+    zone1, zone2 = controller.zone_controllers
+    assert (zone1._sensor, zone2._sensor) == (sensors[3], sensors[2])
+    assert sorted(c.args[0] for c in mqtt.message_callback_add.call_args_list) == [
+        'sensors/2', 'sensors/3']
+    assert zone1._gradient_resource.cache_path == tmp_path / 'gradients-1'
+    assert zone2._gradient_resource.cache_path == tmp_path / 'gradients-2'
+
+
+def test_mqtt_connect_subscribes_to_every_sensor_unless_connection_failed():
+    sensors = {2: Mock(locator='sensors/2'), 3: Mock(locator='sensors/3')}
+    client = Mock()
+    controller_module.mqtt_on_connect(client, {'sensors': sensors}, None,
+                                      Mock(is_failure=False), None)
+    assert client.subscribe.call_args_list == [call('sensors/2'), call('sensors/3')]
+
+    client = Mock()
+    controller_module.mqtt_on_connect(client, {'sensors': sensors}, None,
+                                      Mock(is_failure=True), None)
+    client.subscribe.assert_not_called()

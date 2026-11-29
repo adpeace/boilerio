@@ -23,7 +23,7 @@ classifiers = [
 # Danfoss bridge) need.  The web app's deps live in the [web] extra so the Pi
 # does not have to install (or build) Flask, psycopg2, or the Google-auth stack.
 dependencies = [
-    "requests>=2.31",
+    "httpx>=0.28",
     "paho-mqtt>=2.0",
     "pyserial>=3.5",
 ]
@@ -41,8 +41,9 @@ web = [
     "cachecontrol>=0.13",
     "basicauth>=1.0.0",
     "psycopg2-binary>=2.9.9",
+    "requests>=2.31",
 ]
-test = ["boilerio[web]", "pytest>=8", "requests-mock>=1.11", "mock>=5"]
+test = ["boilerio[web]", "pytest>=8", "pytest-asyncio>=1.0", "mock>=5"]
 
 [project.scripts]
 boilerio-controller = "boilerio.controller:main"
@@ -58,3 +59,5 @@ include = ["boilerio", "README.md", "LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["boilerio/tests", "boilerio/backend/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

@@ -1,5 +1,7 @@
 import configparser
 
+import httpx
+
 CONFIG_PATH = '/etc/boilerio/config.ini'
 
 # Options renamed in 0.5.0, as (section, old name): new name. Configuration
@@ -35,3 +37,9 @@ def api_key_credentials(cfg):
        cfg.has_option('heating', 'api_key_secret'):
         return cfg.get('heating', 'api_key_id'), cfg.get('heating', 'api_key_secret')
     return None
+
+
+def backend_client(cfg):
+    """Return an HTTP client for the configured BoilerIO server, authenticated if an API key is configured."""
+    return httpx.AsyncClient(base_url=cfg.get('heating', 'backend_url'), auth=api_key_credentials(cfg),
+                             timeout=10, headers={'X-Requested-With': 'device'})

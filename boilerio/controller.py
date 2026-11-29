@@ -2,7 +2,7 @@
 
 """Operate heating schedule."""
 
-import sys
+import asyncio
 import json
 import datetime
 from datetime import timedelta
@@ -11,8 +11,8 @@ import time
 import math
 from pathlib import Path
 
+import httpx
 import paho.mqtt.client as mqtt
-from requests.auth import HTTPBasicAuth
 
 from .backend import model # XXX
 from . import config
@@ -21,8 +21,8 @@ from . import update_sensor
 from . import weather
 from . import zones
 from . import startup
-from .background import WorkerPool
-from .cached_resource import CachedResource, refresh_startup
+from .background import add_message_callback
+from .cached_resource import CachedResource, FetchRequest, refresh_startup
 from .version import software_version
 
 logging.basicConfig()
@@ -182,49 +182,46 @@ class AllZoneController(object):
     SCHEDULER_UPDATE_INTERVAL = timedelta(seconds=60)
     FETCH_WAIT_SECONDS = 5
 
-    def __init__(self, backend_url, auth, zone_controllers, heating_timezone,
-                 schedule_cache_path=None, fetch_worker=None, clock=time.monotonic):
+    def __init__(self, backend: httpx.AsyncClient, zone_controllers, heating_timezone,
+                 schedule_cache_path=None, clock=time.monotonic):
         self.clock = clock
-        self.heating_timezone = heating_timezone
         self.scheduler = None
         self._schedule_resource = CachedResource(
-            backend_url + '/schedule',
-            lambda text: SchedulerTemperaturePolicy.from_json(text, heating_timezone),
-            auth=auth, cache_path=schedule_cache_path,
-            update_interval=self.SCHEDULER_UPDATE_INTERVAL, worker=fetch_worker, clock=clock)
-
-        self.backend_url = backend_url
-        self.auth = auth
+            FetchRequest(backend, '/schedule',
+                         lambda text: SchedulerTemperaturePolicy.from_json(text, heating_timezone)),
+            cache_path=schedule_cache_path,
+            update_interval=self.SCHEDULER_UPDATE_INTERVAL, clock=clock)
         self.zone_controllers = zone_controllers
 
-    def iteration(self, now: datetime.datetime, tick: float) -> None:
+    async def iteration(self, now: datetime.datetime, tick: float) -> None:
         """Perform one iteration of the control loop
 
         :param datetime now: The current wall-clock time.
         :param float tick: Monotonic time in seconds."""
         fetch_deadline = self.clock() + self.FETCH_WAIT_SECONDS
-        self.scheduler = self._schedule_resource.get(fetch_deadline)
+        self.scheduler = await self._schedule_resource.get(fetch_deadline)
 
         # Update thermostats:
         if self.scheduler:
             for controller in self.zone_controllers:
-                controller.iteration(self.scheduler, now, tick, fetch_deadline)
+                await controller.iteration(self.scheduler, now, tick, fetch_deadline)
 
 
-def build_controller(conf, backend_url, auth, mqttc, fetch_worker, upload_worker,
-                     cache_dir=Path('/var/lib/boilerio'), startup_timeout=30, clock=time.monotonic):
+async def build_controller(conf, backend: httpx.AsyncClient, public_http: httpx.AsyncClient, mqttc,
+                           cache_dir=Path('/var/lib/boilerio'), startup_timeout=30, clock=time.monotonic):
     """Return a multi-zone controller and its sensors after loading startup data."""
     # Complete bounded startup refreshes before the control loop starts using cached data.
     deadline = clock() + startup_timeout
     cache_dir = Path(cache_dir)
-    weather_obj = weather.Weather(conf.get('weather', 'apikey'),
+    weather_obj = weather.Weather(public_http,
+                                  conf.get('weather', 'apikey'),
                                   conf.get('weather', 'location'),
-                                  cache_time=timedelta(minutes=20), worker=fetch_worker, clock=clock)
-    configuration = startup.load_configuration(
-        backend_url, auth, min(deadline, clock() + 10), cache_dir / 'configuration', clock=clock)
-    sensor_updater = update_sensor.TempSensorUpdater(backend_url, auth, upload_worker)
+                                  cache_time=timedelta(minutes=20), clock=clock)
+    configuration = await startup.load_configuration(
+        backend, min(10, startup_timeout), cache_dir / 'configuration')
+    sensor_updater = update_sensor.TempSensorUpdater(backend)
     for sensor in configuration.sensors.values():
-        sensor.register_mqtt_callbacks(mqttc)
+        add_message_callback(mqttc, sensor.locator, sensor.handle_message)
         sensor_updater.add_sensor(sensor)
 
     controllers = []
@@ -233,64 +230,41 @@ def build_controller(conf, backend_url, auth, mqttc, fetch_worker, upload_worker
                             conf.get('heating', 'demand_request_topic'))
         sensor = configuration.sensors[zone.sensor_id]
         controller = zones.ZoneController(
-            zone, boiler, sensor, thermostat.Thermostat(boiler, sensor),
-            backend_url, auth, weather_obj,
-            gradient_table_cache_path=cache_dir / f'gradients-{zone.zone_id}',
-            fetch_worker=fetch_worker, upload_worker=upload_worker, clock=clock)
+            zone, sensor, thermostat.Thermostat(boiler, sensor),
+            backend, weather_obj,
+            gradient_table_cache_path=cache_dir / f'gradients-{zone.zone_id}', clock=clock)
         controllers.append(controller)
 
     controller = AllZoneController(
-        backend_url, auth, controllers, configuration.timezone,
-        schedule_cache_path=cache_dir / 'schedule', fetch_worker=fetch_worker, clock=clock)
-    refresh_startup([controller._schedule_resource] + [
-        zone._gradient_resource for zone in controllers] + [weather_obj._resource], deadline, clock)
+        backend, controllers, configuration.timezone,
+        schedule_cache_path=cache_dir / 'schedule', clock=clock)
+    await refresh_startup([controller._schedule_resource] + [
+        zone._gradient_resource for zone in controllers] + [weather_obj._resource],
+        deadline - clock())
     return controller, configuration.sensors
 
-def main():
-    logger.info("Starting boilerio-controller %s", software_version())
-    conf = config.load_config()
 
-    # Log in to the server with the API key, if one is configured.
-    credentials = config.api_key_credentials(conf)
-    if credentials:
-        logger.info("Using HTTP basic authentication")
-        auth = HTTPBasicAuth(*credentials)
-    else:
-        logger.info("Not using HTTP authentication")
-        auth = None
-
-    if len(sys.argv) == 2:
-        backend_url = sys.argv[1]
-    else:
-        backend_url = conf.get('heating', 'backend_url')
-
-    userdata = {
-        'conf': conf,
-        'backend_url': backend_url,
-        'auth': auth,
-        'sensors': {},
-        }
+async def run(conf):
+    userdata = {}
     mqttc = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, userdata=userdata)
-    mqttc.username_pw_set(conf.get('mqtt', 'user'),
-                          conf.get('mqtt', 'password'))
+    mqttc.username_pw_set(conf.get('mqtt', 'user'), conf.get('mqtt', 'password'))
     mqttc.on_connect = mqtt_on_connect
-    fetch_worker = WorkerPool(name='fetch')
-    upload_worker = WorkerPool(name='upload')
-    try:
-        controller, sensors = build_controller(
-            conf, backend_url, auth, mqttc, fetch_worker, upload_worker)
-        userdata['sensors'] = sensors
+    async with config.backend_client(conf) as backend, \
+            httpx.AsyncClient(timeout=10) as public_http:
+        controller, userdata['sensors'] = await build_controller(conf, backend, public_http, mqttc)
         mqttc.connect(conf.get('mqtt', 'host'), 1883, 60)
         mqttc.loop_start()
         try:
             while True:
-                controller.iteration(datetime.datetime.now(datetime.timezone.utc), time.monotonic())
-                time.sleep(1)
+                await controller.iteration(datetime.datetime.now(datetime.timezone.utc), time.monotonic())
+                await asyncio.sleep(1)
         finally:
             mqttc.loop_stop()
-    finally:
-        fetch_worker.close()
-        upload_worker.close()
+
+
+def main():
+    logger.info("Starting boilerio-controller %s", software_version())
+    asyncio.run(run(config.load_config()))
 
 if __name__ == "__main__":
     main()

@@ -39,3 +39,18 @@ def test_api_key_credentials_need_both_values(tmp_path):
     assert config.api_key_credentials(only_id) is None
     no_heating = config.load_config(write(tmp_path, "[mqtt]\nhost = broker\n"))
     assert config.api_key_credentials(no_heating) is None
+
+
+@pytest.mark.parametrize('options, authorization', [
+    ({'api_key_id': '3', 'api_key_secret': 'secret'}, 'Basic MzpzZWNyZXQ='),
+    ({}, None),
+])
+async def test_backend_client_sends_device_header_and_configured_auth(options, authorization):
+    cfg = config.configparser.RawConfigParser()
+    cfg.read_dict({'heating': {'backend_url': 'https://heating.example.com/api', **options}})
+    async with config.backend_client(cfg) as client:
+        request = client.build_request('POST', '/zones/1/reported_state')
+        request = next(client.auth.sync_auth_flow(request)) if client.auth else request
+    assert str(request.url) == 'https://heating.example.com/api/zones/1/reported_state'
+    assert request.headers['X-Requested-With'] == 'device'
+    assert request.headers.get('Authorization') == authorization

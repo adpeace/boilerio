@@ -21,7 +21,7 @@ def test_callback_with_correct_temperature():
     ts.add_callback(cb)
 
     # When: Simulate MQTT callback:
-    ts._temp_callback(None, None, msg)
+    ts.handle_message(msg)
 
     # Then:
     cb.assert_called_with(ts)
@@ -40,7 +40,7 @@ def test_failed_callback_doesnt_cause_leaked_exception():
     ts.add_callback(cb)
 
     # When/Then: simulate MQTT callback - this should not raise:
-    ts._temp_callback(None, None, msg)
+    ts.handle_message(msg)
 
     cb.assert_called_with(ts)
 
@@ -58,7 +58,7 @@ def test_all_callbacks_run_even_if_one_fails():
     ts.add_callback(cb2)
 
     # When/Then: simulate MQTT callback - this should not raise:
-    ts._temp_callback(None, None, msg)
+    ts.handle_message(msg)
 
     cb.assert_called_once()
     cb2.assert_called_once()
@@ -72,8 +72,8 @@ def test_one_callback_delivers_all_values_even_when_unchanged():
         'temperature': '17.96', 'humidity': '61.9', 'battery': '2.5',
     }))
 
-    sensor._temp_callback(None, None, msg)
-    sensor._temp_callback(None, None, msg)
+    sensor.handle_message(msg)
+    sensor.handle_message(msg)
 
     assert len(readings) == 2
     assert readings[0] is not readings[1]
@@ -93,7 +93,7 @@ def test_invalid_battery_does_not_discard_temperature(battery):
         'temperature': '18.59', 'humidity': '67.8', 'battery': battery,
     }))
 
-    sensor._temp_callback(None, None, msg)
+    sensor.handle_message(msg)
 
     assert sensor.reading.temperature == 18.59
     assert sensor.reading.battery_voltage is None
@@ -104,12 +104,12 @@ def test_missing_battery_is_not_copied_from_the_previous_report():
     sensor = tempsensor.EmonTHSensor(SENSOR_ID, LOCATOR)
     callback = mock.Mock()
     sensor.add_callback(callback)
-    sensor._temp_callback(None, None, mock.Mock(topic=LOCATOR, payload=json.dumps({
+    sensor.handle_message(mock.Mock(topic=LOCATOR, payload=json.dumps({
         'temperature': '18.59', 'humidity': '67.8', 'battery': '2.5',
     })))
     assert sensor.reading.battery_voltage == 2.5
 
-    sensor._temp_callback(None, None, mock.Mock(topic=LOCATOR, payload=json.dumps({
+    sensor.handle_message(mock.Mock(topic=LOCATOR, payload=json.dumps({
         'temperature': '19', 'humidity': '67.8',
     })))
     assert sensor.reading.battery_voltage is None
@@ -120,7 +120,7 @@ def test_malformed_or_unrelated_messages_do_not_publish_previous_readings():
     sensor = tempsensor.EmonTHSensor(SENSOR_ID, LOCATOR)
     callback = mock.Mock()
     sensor.add_callback(callback)
-    sensor._temp_callback(None, None, mock.Mock(topic=LOCATOR,
+    sensor.handle_message(mock.Mock(topic=LOCATOR,
                                               payload='{"temperature": 18.59, "humidity": 67.8, "battery": 1.2}'))
     previous = sensor.reading
     callback.reset_mock()
@@ -128,6 +128,6 @@ def test_malformed_or_unrelated_messages_do_not_publish_previous_readings():
                 mock.Mock(topic=LOCATOR, payload='bad json'),
                 mock.Mock(topic=LOCATOR, payload='{"temperature": "bad"}'),
                 mock.Mock(topic=LOCATOR, payload='{"battery": "1.2"}')]:
-        sensor._temp_callback(None, None, msg)
+        sensor.handle_message(msg)
     assert sensor.reading is previous
     callback.assert_not_called()

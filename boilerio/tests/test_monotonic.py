@@ -2,27 +2,8 @@
 
 from datetime import datetime
 from unittest.mock import Mock
-from zoneinfo import ZoneInfo
-
-import requests_mock
 
 from boilerio import controller as controller_module, tempsensor
-from .http_helpers import Clock, InlineWorker, iterate_at
-
-
-def test_polling_uses_elapsed_seconds_and_keeps_policy_on_http_failure():
-    controller = controller_module.AllZoneController('http://scheduler', None, [],
-                                            ZoneInfo('Europe/London'), fetch_worker=InlineWorker(), clock=Clock())
-    with requests_mock.Mocker() as requests:
-        requests.get('http://scheduler/schedule', json={'schedule': {}, 'target_override': []})
-        iterate_at(controller, datetime(2026, 10, 25, 0, 59, 59), 0)
-        policy = controller.scheduler
-        iterate_at(controller, datetime(2026, 10, 25, 1), 1)
-        assert requests.call_count == 1
-        requests.get('http://scheduler/schedule', status_code=503)
-        iterate_at(controller, datetime(2026, 10, 25), 60)
-        assert requests.call_count == 2
-        assert controller.scheduler is policy
 
 
 def test_unchanged_sensor_values_refresh_monotonic_freshness(monkeypatch):
@@ -36,8 +17,8 @@ def test_unchanged_sensor_values_refresh_monotonic_freshness(monkeypatch):
     callback = Mock()
     sensor.add_callback(callback)
     msg = Mock(topic='sensor', payload='{"temperature":20,"humidity":60}')
-    sensor._temp_callback(None, None, msg)
-    sensor._temp_callback(None, None, msg)
+    sensor.handle_message(msg)
+    sensor.handle_message(msg)
     assert sensor.reading.when == now
     assert sensor.reading.received_at == 100
     assert callback.call_count == 2
