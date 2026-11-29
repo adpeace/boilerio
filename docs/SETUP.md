@@ -403,7 +403,7 @@ environment. Install the same version as the controller image you're using
 ```bash
 sudo apt install python3-venv
 sudo -u boilerio python3 -m venv /home/boilerio/venv
-sudo -u boilerio /home/boilerio/venv/bin/pip install 'boilerio[web]==0.5.0'
+sudo -u boilerio /home/boilerio/venv/bin/pip install 'boilerio[web]==0.5.1'
 ```
 
 **Settings.** Copy [`example-settings.cfg`](../example-settings.cfg) to
