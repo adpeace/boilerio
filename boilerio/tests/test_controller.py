@@ -296,14 +296,8 @@ async def test_build_controller_pairs_each_zone_with_its_own_sensor(http, tmp_pa
     assert zone2._gradient_resource.cache_path == tmp_path / 'gradients-2'
 
 
-def test_mqtt_connect_subscribes_to_every_sensor_unless_connection_failed():
-    sensors = {2: Mock(locator='sensors/2'), 3: Mock(locator='sensors/3')}
+def test_subscribes_to_every_sensor():
     client = Mock()
-    controller_module.mqtt_on_connect(client, {'sensors': sensors}, None,
-                                      Mock(is_failure=False), None)
+    controller_module.subscribe_to_sensors(
+        client, {2: Mock(locator='sensors/2'), 3: Mock(locator='sensors/3')})
     assert client.subscribe.call_args_list == [call('sensors/2'), call('sensors/3')]
-
-    client = Mock()
-    controller_module.mqtt_on_connect(client, {'sensors': sensors}, None,
-                                      Mock(is_failure=True), None)
-    client.subscribe.assert_not_called()

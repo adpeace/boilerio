@@ -115,7 +115,7 @@ def monitor_client(monkeypatch, tmp_path):
     monkeypatch.setattr(monitor, 'httpx', SimpleNamespace(
         AsyncClient=lambda **kwargs: http.client(**kwargs), HTTPError=httpx.HTTPError))
     mqtt = Mock()
-    monkeypatch.setattr(monitor.mqtt, 'Client', Mock(return_value=mqtt))
+    monkeypatch.setattr(monitor.config.mqtt, 'Client', Mock(return_value=mqtt))
     started = asyncio.Event()
 
     async def run(on_start=lambda: None, until=started):

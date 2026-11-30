@@ -3,6 +3,7 @@
 """Operate heating schedule."""
 
 import asyncio
+import sys
 import json
 import datetime
 from datetime import timedelta
@@ -49,11 +50,13 @@ class MqttBoiler(object):
         if cmd != self.last_cmd or \
            self.last_cmd_time < now - self.REISSUE_TIMEOUT.total_seconds():
             logger.debug("Issuing boiler command %s for relay %s", cmd, self.thermostat_id)
-            self.mqttc.publish(self.zone_demand_topic, json.dumps({
+            result = self.mqttc.publish(self.zone_demand_topic, json.dumps({
                 'thermostat': self.thermostat_id,
                 'command': cmd}))
-            self.last_cmd = cmd
-            self.last_cmd_time = now
+            # A command that couldn't be sent (e.g. while disconnected) is retried next time.
+            if result.rc == mqtt.MQTT_ERR_SUCCESS:
+                self.last_cmd = cmd
+                self.last_cmd_time = now
 
     def on(self):
         self._command('O')
@@ -167,11 +170,8 @@ class SchedulerTemperaturePolicy(object):
                 break
         return target
 
-def mqtt_on_connect(client, userdata, flags, reason_code, properties):
-    if reason_code.is_failure:
-        logger.error("Error connecting to MQTT: %s", reason_code)
-        return
-    for sensor in userdata['sensors'].values():
+def subscribe_to_sensors(client, sensors):
+    for sensor in sensors.values():
         client.subscribe(sensor.locator)
 
 class AllZoneController(object):
@@ -245,14 +245,12 @@ async def build_controller(conf, backend: httpx.AsyncClient, public_http: httpx.
 
 
 async def run(conf):
-    userdata = {}
-    mqttc = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, userdata=userdata)
-    mqttc.username_pw_set(conf.get('mqtt', 'user'), conf.get('mqtt', 'password'))
-    mqttc.on_connect = mqtt_on_connect
+    sensors = {}
+    mqttc = config.mqtt_client(conf, lambda client: subscribe_to_sensors(client, sensors))
     async with config.backend_client(conf) as backend, \
             httpx.AsyncClient(timeout=10) as public_http:
-        controller, userdata['sensors'] = await build_controller(conf, backend, public_http, mqttc)
-        mqttc.connect(conf.get('mqtt', 'host'), 1883, 60)
+        controller, configured_sensors = await build_controller(conf, backend, public_http, mqttc)
+        sensors.update(configured_sensors)
         mqttc.loop_start()
         try:
             while True:
@@ -264,7 +262,11 @@ async def run(conf):
 
 def main():
     logger.info("Starting boilerio-controller %s", software_version())
-    asyncio.run(run(config.load_config()))
+    try:
+        asyncio.run(run(config.load_config()))
+    except startup.ConfigurationUnavailable as error:
+        logger.critical("%s", error)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

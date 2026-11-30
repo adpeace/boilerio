@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from boilerio import controller as controller_module, zones
+from boilerio import controller as controller_module, startup, zones
 from boilerio.weather import WEATHER_API_ENDPOINT
 from .http_helpers import Clock, FakeHttp, read_at
 
@@ -114,7 +114,7 @@ async def test_configuration_and_schedule_share_the_startup_deadline(tmp_path, o
 
 async def test_startup_without_online_or_cached_configuration_fails_before_control(http, tmp_path):
     mqtt = Mock()
-    with pytest.raises(ValueError, match='No valid startup'):
+    with pytest.raises(startup.ConfigurationUnavailable):
         await build_controller(http, tmp_path, mqtt)
     mqtt.publish.assert_not_called()
 

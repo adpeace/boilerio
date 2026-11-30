@@ -1,6 +1,12 @@
 import configparser
+import logging
 
 import httpx
+import paho.mqtt.client as mqtt
+
+logger = logging.getLogger(__name__)
+# Like the daemon modules, report MQTT connections above the root logger's default WARNING level.
+logger.setLevel(logging.INFO)
 
 CONFIG_PATH = '/etc/boilerio/config.ini'
 
@@ -43,3 +49,27 @@ def backend_client(cfg):
     """Return an HTTP client for the configured BoilerIO server, authenticated if an API key is configured."""
     return httpx.AsyncClient(base_url=cfg.get('heating', 'backend_url'), auth=api_key_credentials(cfg),
                              timeout=10, headers={'X-Requested-With': 'device'})
+
+
+def mqtt_client(cfg, subscribe):
+    """Return an MQTT client for the configured broker, calling subscribe(client) on each connection.
+
+    The client connects and reconnects once its network loop starts, retrying
+    at most every 10 seconds, so a broker outage delays control only briefly.
+    """
+    def on_connect(client, userdata, flags, reason_code, properties):
+        if reason_code.is_failure:
+            logger.error("Error connecting to MQTT: %s", reason_code)
+            return
+        logger.info("Connected to MQTT broker")
+        subscribe(client)
+
+    def on_disconnect(client, userdata, flags, reason_code, properties):
+        logger.warning("Disconnected from MQTT broker: %s", reason_code)
+
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    client.username_pw_set(cfg.get('mqtt', 'user'), cfg.get('mqtt', 'password'))
+    client.reconnect_delay_set(max_delay=10)
+    client.on_connect, client.on_disconnect = on_connect, on_disconnect
+    client.connect_async(cfg.get('mqtt', 'host'), 1883, 60)
+    return client

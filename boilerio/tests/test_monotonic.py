@@ -40,11 +40,24 @@ def test_thermostat_freshness_uses_receipt_tick_not_sensor_wall_time():
 
 def test_boiler_reissues_commands_after_elapsed_timeout(monkeypatch):
     mqtt = Mock()
+    mqtt.publish.return_value.rc = controller_module.mqtt.MQTT_ERR_SUCCESS
     ticks = iter([0, 119, 121])
     monkeypatch.setattr(controller_module.time, 'monotonic', lambda: next(ticks))
     boiler = controller_module.MqttBoiler(1, mqtt, 'demand')
     boiler.on()
     boiler.on()
     assert mqtt.publish.call_count == 1
+    boiler.on()
+    assert mqtt.publish.call_count == 2
+
+
+def test_boiler_retries_command_that_could_not_be_sent(monkeypatch):
+    mqtt = Mock()
+    mqtt.publish.side_effect = [Mock(rc=controller_module.mqtt.MQTT_ERR_NO_CONN),
+                                Mock(rc=controller_module.mqtt.MQTT_ERR_SUCCESS)]
+    monkeypatch.setattr(controller_module.time, 'monotonic', lambda: 0)
+    boiler = controller_module.MqttBoiler(1, mqtt, 'demand')
+    boiler.on()  # Broker unavailable: not recorded as sent.
+    boiler.on()
     boiler.on()
     assert mqtt.publish.call_count == 2

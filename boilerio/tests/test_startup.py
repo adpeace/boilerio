@@ -1,6 +1,7 @@
 """Startup configuration: validation, online loading, and snapshot fallback."""
 
 import asyncio
+import importlib
 import json
 import os
 
@@ -119,5 +120,20 @@ async def test_invalid_snapshot_cannot_supply_partial_startup_configuration(http
         data['zones'][0]['sensor_id'] = 3
     path.write_text(json.dumps(data))
     http.get(URL + '/system', json={'timezone': 'UTC'})  # Everything else is unavailable.
-    with pytest.raises(ValueError, match='No valid startup configuration'):
+    with pytest.raises(startup.ConfigurationUnavailable):
         await startup.load_configuration(http.client(base_url=URL), 3, path)
+
+
+@pytest.mark.parametrize('daemon, run', [('controller', 'run'), ('monitor', 'run_monitor')])
+def test_daemon_exits_with_message_when_no_configuration_is_available(monkeypatch, caplog, daemon, run):
+    module = importlib.import_module(f'boilerio.{daemon}')
+
+    async def unavailable(conf):
+        raise startup.ConfigurationUnavailable('No valid startup configuration')
+
+    monkeypatch.setattr(module.config, 'load_config', lambda: None)
+    monkeypatch.setattr(module, run, unavailable)
+    with pytest.raises(SystemExit) as exit:
+        module.main()
+    assert exit.value.code == 1
+    assert 'No valid startup configuration' in caplog.text

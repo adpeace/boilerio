@@ -16,6 +16,10 @@ from .tempsensor import EmonTHSensor
 logger = logging.getLogger(__name__)
 
 
+class ConfigurationUnavailable(Exception):
+    """Neither the server nor the saved snapshot supplied a valid configuration."""
+
+
 def parse_timezone(data) -> ZoneInfo:
     return ZoneInfo(data['timezone'])
 
@@ -117,4 +121,4 @@ async def load_configuration(client: httpx.AsyncClient, timeout: float, cache_pa
     else:
         log_backup_file_age(cache_path)
         return configuration
-    raise ValueError('No valid startup configuration available from server or cache')
+    raise ConfigurationUnavailable('No valid startup configuration available from server or cache')

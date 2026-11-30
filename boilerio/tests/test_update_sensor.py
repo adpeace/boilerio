@@ -139,3 +139,12 @@ async def test_sensor_uploads_coalesce_and_keep_original_timestamps(http, update
 
     assert [body['value'] for body in sent] == [18, 20]
     assert sent[-1]['when'] == when
+
+
+async def test_failed_upload_log_names_errors_without_a_message(http, updater, caplog):
+    sensor = EmonTHSensor(5, 'emon_sensors/emonth5')
+    updater.add_sensor(sensor)
+    http.post('http://foo/sensor/5/readings', exc=httpx.ReadTimeout(''))
+    report(sensor)
+    await updater.uploads.wait_idle()
+    assert 'Failed to post temperature update for sensor 5: ReadTimeout' in caplog.text

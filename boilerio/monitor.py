@@ -8,7 +8,7 @@ import time
 import json
 import httpx
 from pathlib import Path
-import paho.mqtt.client as mqtt
+import sys
 
 from . import config
 from . import weather
@@ -134,7 +134,11 @@ class MqttMonitor(Monitor):
 
 def main():
     logger.info("Starting boilerio monitor %s", software_version())
-    asyncio.run(run_monitor(config.load_config()))
+    try:
+        asyncio.run(run_monitor(config.load_config()))
+    except startup.ConfigurationUnavailable as error:
+        logger.critical("%s", error)
+        sys.exit(1)
 
 
 async def run_monitor(conf):
@@ -169,18 +173,11 @@ async def run_monitor(conf):
                 uploads.submit(zone_id, upload)
             return post_gradient
 
-        # Connect to MQTT:
-        def mqtt_on_connect(client, userdata, flags, reason_code, properties):
-            if reason_code.is_failure:
-                logger.error("Error connecting to MQTT: %s", reason_code)
-                return
+        def subscribe(client):
             client.subscribe(conf.get('heating', 'info_basetopic') + '/#')
             for zone in zones:
                 client.subscribe(sensors[zone.sensor_id].locator)
-        mqttc = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-        mqttc.username_pw_set(conf.get('mqtt', 'user'),
-                              conf.get('mqtt', 'password'))
-        mqttc.on_connect = mqtt_on_connect
+        mqttc = config.mqtt_client(conf, subscribe)
 
         for zone in zones:
             zone_monitor = MqttMonitor(weather_obj, post_gradient_fn(zone.zone_id))
@@ -190,7 +187,6 @@ async def run_monitor(conf):
                                  zone_monitor.mqtt_temperature_update)
             add_message_callback(mqttc, relay_topic, zone_monitor.mqtt_relay_update)
 
-        mqttc.connect(conf.get('mqtt', 'host'), 1883, 60)
         mqttc.loop_start()
         try:
             await asyncio.Event().wait()

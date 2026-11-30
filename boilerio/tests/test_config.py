@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import pytest
 
 from .. import config
@@ -54,3 +56,20 @@ async def test_backend_client_sends_device_header_and_configured_auth(options, a
     assert str(request.url) == 'https://heating.example.com/api/zones/1/reported_state'
     assert request.headers['X-Requested-With'] == 'device'
     assert request.headers.get('Authorization') == authorization
+
+
+def test_mqtt_client_reconnects_quickly_and_subscribes_on_each_successful_connection(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(config.mqtt, 'Client', Mock(return_value=client))
+    cfg = config.configparser.RawConfigParser()
+    cfg.read_dict({'mqtt': {'host': 'broker', 'user': 'user', 'password': 'secret'}})
+    subscribe = Mock()
+
+    assert config.mqtt_client(cfg, subscribe) is client
+    client.username_pw_set.assert_called_once_with('user', 'secret')
+    client.reconnect_delay_set.assert_called_once_with(max_delay=10)
+    client.connect_async.assert_called_once_with('broker', 1883, 60)
+    client.on_connect(client, None, None, Mock(is_failure=True), None)
+    subscribe.assert_not_called()
+    client.on_connect(client, None, None, Mock(is_failure=False), None)
+    subscribe.assert_called_once_with(client)

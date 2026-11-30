@@ -56,4 +56,5 @@ class TempSensorUpdater(object):
             # Failed uploads can retry on the next actual MQTT report.
             self._last_reports[key] = (value, received_at)
         except Exception as e:
-            logger.error('Failed to post %s update for sensor %d: %s', key[1], key[0], e)
+            # Some exceptions, such as httpx timeouts, have no message.
+            logger.error('Failed to post %s update for sensor %d: %s', key[1], key[0], str(e) or type(e).__name__)
