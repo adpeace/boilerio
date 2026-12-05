@@ -23,7 +23,7 @@ from . import weather
 from . import zones
 from . import startup
 from .background import add_message_callback
-from .cached_resource import CachedResource, FetchRequest, refresh_startup
+from .cached_resource import CachedResource, refresh_startup
 from .version import software_version
 
 logging.basicConfig()
@@ -187,8 +187,8 @@ class AllZoneController(object):
         self.clock = clock
         self.scheduler = None
         self._schedule_resource = CachedResource(
-            FetchRequest(backend, '/schedule',
-                         lambda text: SchedulerTemperaturePolicy.from_json(text, heating_timezone)),
+            backend, '/schedule',
+            lambda text: SchedulerTemperaturePolicy.from_json(text, heating_timezone),
             cache_path=schedule_cache_path,
             update_interval=self.SCHEDULER_UPDATE_INTERVAL, clock=clock)
         self.zone_controllers = zone_controllers
@@ -213,10 +213,10 @@ async def build_controller(conf, backend: httpx.AsyncClient, public_http: httpx.
     # Complete bounded startup refreshes before the control loop starts using cached data.
     deadline = clock() + startup_timeout
     cache_dir = Path(cache_dir)
-    weather_obj = weather.Weather(public_http,
-                                  conf.get('weather', 'apikey'),
-                                  conf.get('weather', 'location'),
-                                  cache_time=timedelta(minutes=20), clock=clock)
+    outdoor_weather = weather.weather_resource(public_http,
+                                               conf.get('weather', 'apikey'),
+                                               conf.get('weather', 'location'),
+                                               cache_time=timedelta(minutes=20), clock=clock)
     configuration = await startup.load_configuration(
         backend, min(10, startup_timeout), cache_dir / 'configuration')
     sensor_updater = update_sensor.TempSensorUpdater(backend)
@@ -231,7 +231,7 @@ async def build_controller(conf, backend: httpx.AsyncClient, public_http: httpx.
         sensor = configuration.sensors[zone.sensor_id]
         controller = zones.ZoneController(
             zone, sensor, thermostat.Thermostat(boiler, sensor),
-            backend, weather_obj,
+            backend, outdoor_weather,
             gradient_table_cache_path=cache_dir / f'gradients-{zone.zone_id}', clock=clock)
         controllers.append(controller)
 
@@ -239,7 +239,7 @@ async def build_controller(conf, backend: httpx.AsyncClient, public_http: httpx.
         backend, controllers, configuration.timezone,
         schedule_cache_path=cache_dir / 'schedule', clock=clock)
     await refresh_startup([controller._schedule_resource] + [
-        zone._gradient_resource for zone in controllers] + [weather_obj._resource],
+        zone._gradient_resource for zone in controllers] + [outdoor_weather],
         deadline - clock())
     return controller, configuration.sensors
 

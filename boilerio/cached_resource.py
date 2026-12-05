@@ -27,43 +27,30 @@ FETCH_TIMEOUT_SECONDS = 30
 
 
 @dataclass(frozen=True)
-class FetchRequest(Generic[T]):
-    """An HTTP GET request, the client that sends it, and the parser for its response text."""
-
-    client: httpx.AsyncClient
-    url: str
-    parser: Callable[[str], T]
-    params: QueryParams | None = None
-
-
-@dataclass(frozen=True)
 class FetchResult(Generic[T]):
-    """A parsed HTTP response and its original text; failures have no text."""
+    """A parsed HTTP response and the original text it was parsed from."""
 
-    value: T | None = None
-    text: str | None = None
-
-    @property
-    def success(self) -> bool:
-        return self.text is not None
+    value: T
+    text: str
 
 
-async def fetch(request: FetchRequest[T]) -> FetchResult[T]:
-    """Fetch and parse an HTTP response without updating any cache."""
+async def fetch(client: httpx.AsyncClient, url: str, parser: Callable[[str], T],
+                params: QueryParams | None = None) -> FetchResult[T] | None:
+    """Fetch and parse an HTTP response, returning None on any failure."""
     try:
         async with asyncio.timeout(FETCH_TIMEOUT_SECONDS):
-            response = await request.client.get(request.url, params=request.params)
+            response = await client.get(url, params=params)
         if response.status_code == 200:
-            return FetchResult(request.parser(response.text), response.text)
-        logger.error("Couldn't retrieve %s (status %d)", request.url, response.status_code)
+            return FetchResult(parser(response.text), response.text)
+        logger.error("Couldn't retrieve %s (status %d)", url, response.status_code)
     except TimeoutError:
-        logger.error("Couldn't retrieve %s: timed out", request.url)
+        logger.error("Couldn't retrieve %s: timed out", url)
     except httpx.HTTPError as error:
         # Request exception messages can include credential-bearing query strings.
-        logger.error("Couldn't retrieve %s: %s", request.url, type(error).__name__)
+        logger.error("Couldn't retrieve %s: %s", url, type(error).__name__)
     except Exception as error:
-        logger.error("Couldn't parse %s: %s", request.url, error)
-    return FetchResult()
+        logger.error("Couldn't parse %s: %s", url, error)
+    return None
 
 
 def log_backup_file_age(path: CachePath) -> None:
@@ -96,44 +83,34 @@ def write_backup(path: CachePath, text: str) -> None:
 
 
 class CachedResource(Generic[T]):
-    """A parsed HTTP resource with background refreshes and a disk fallback."""
+    """A parsed HTTP resource with background refreshes and a disk fallback.
 
-    def __init__(self, request: FetchRequest[T], cache_path: CachePath | None = None,
+    Call initialize() once at startup, then get() or latest() to read it.
+    """
+
+    RETRY_INTERVAL_SECONDS = 60
+
+    def __init__(self, client: httpx.AsyncClient, url: str, parser: Callable[[str], T], *,
+                 params: QueryParams | None = None, cache_path: CachePath | None = None,
                  update_interval: timedelta = timedelta(minutes=1),
-                 retry_interval: timedelta = timedelta(minutes=1),
                  clock: Callable[[], float] = time.monotonic) -> None:
-        self.request = request
+        self.client, self.url, self.parser, self.params = client, url, parser, params
         self.cache_path = Path(cache_path) if cache_path is not None else None
         self.update_interval = update_interval.total_seconds()
-        self.retry_interval = retry_interval.total_seconds()
         self.clock = clock
         self.value: T | None = None
         self._next_attempt: float | None = None
         self._refresh: asyncio.Task[None] | None = None
 
-    def accept(self, result: FetchResult[T]) -> None:
-        """Apply a fetch result to the cache and schedule the next refresh or retry."""
-        self._next_attempt = self.clock() + (
-            self.update_interval if result.success else self.retry_interval)
-        if result.success:
-            self.value = result.value
-            if self.cache_path is not None:
-                write_backup(self.cache_path, result.text)
-
-    def load_backup(self) -> None:
-        """Read the disk backup if no value is available; missing or unusable backups are ignored."""
-        if self.value is None and self.cache_path is not None:
-            try:
-                self.value = self.request.parser(self.cache_path.read_text())
-                log_backup_file_age(self.cache_path)
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                logger.warning("Couldn't load backup %s: %s", self.cache_path, error)
-
-    async def _run_refresh(self) -> None:
+    async def initialize(self, timeout: float) -> None:
+        """Fetch the resource within timeout seconds, or else load its disk backup."""
         try:
-            self.accept(await fetch(self.request))
-        finally:
-            self._refresh = None
+            async with asyncio.timeout(timeout):
+                await self._fetch()
+        except TimeoutError:
+            logger.warning('Timed out refreshing %s at startup', self.url)
+        if self.value is None:
+            self._load_backup()
 
     def latest(self) -> T | None:
         """Return the cached value without waiting, starting a background refresh when due."""
@@ -152,15 +129,30 @@ class CachedResource(Generic[T]):
             await asyncio.wait((self._refresh,), timeout=max(0, deadline - self.clock()))
         return self.value
 
+    async def _fetch(self) -> None:
+        result = await fetch(self.client, self.url, self.parser, self.params)
+        self._next_attempt = self.clock() + (
+            self.update_interval if result else self.RETRY_INTERVAL_SECONDS)
+        if result:
+            self.value = result.value
+            if self.cache_path is not None:
+                write_backup(self.cache_path, result.text)
+
+    async def _run_refresh(self) -> None:
+        try:
+            await self._fetch()
+        finally:
+            self._refresh = None
+
+    def _load_backup(self) -> None:
+        if self.cache_path is not None:
+            try:
+                self.value = self.parser(self.cache_path.read_text())
+                log_backup_file_age(self.cache_path)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                logger.warning("Couldn't load backup %s: %s", self.cache_path, error)
+
 
 async def refresh_startup(resources: Collection[CachedResource[Any]], timeout: float) -> None:
-    """Initialize resource caches concurrently from fetches completed within timeout, or disk backups."""
-    async def refresh(resource: CachedResource[Any]) -> None:
-        try:
-            async with asyncio.timeout(timeout):
-                resource.accept(await fetch(resource.request))
-        except TimeoutError:
-            logger.warning('Timed out refreshing %s at startup', resource.request.url)
-        resource.load_backup()
-
-    await asyncio.gather(*(refresh(resource) for resource in resources))
+    """Initialize resources concurrently, sharing one startup timeout."""
+    await asyncio.gather(*(resource.initialize(timeout) for resource in resources))

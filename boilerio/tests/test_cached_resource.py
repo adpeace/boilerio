@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from boilerio import cached_resource
-from boilerio.cached_resource import CachedResource, FetchRequest, refresh_startup
+from boilerio.cached_resource import CachedResource, refresh_startup
 from .http_helpers import Clock, FakeHttp, read_at
 
 
@@ -24,9 +24,9 @@ def http():
 
 
 def make_resource(http, parser=parse_value, params=None, client=None, **kwargs):
-    request = FetchRequest(client or http.client(), URL, parser, params)
-    resource = CachedResource(request, clock=Clock(), **kwargs)
-    resource.load_backup()
+    resource = CachedResource(client or http.client(), URL, parser, params=params,
+                              clock=Clock(), **kwargs)
+    resource._load_backup()
     return resource
 
 
@@ -39,8 +39,8 @@ async def test_startup_refresh_keeps_backup_for_requests_unfinished_at_timeout(h
     backup.write_text('{"value": "backup"}')
     http.get(URL, slow)
     http.get(URL + '/fast', json={'value': 'fast'})
-    resources = [CachedResource(FetchRequest(http.client(), URL, parse_value), cache_path=backup),
-                 CachedResource(FetchRequest(http.client(), URL + '/fast', parse_value))]
+    resources = [CachedResource(http.client(), URL, parse_value, cache_path=backup),
+                 CachedResource(http.client(), URL + '/fast', parse_value)]
     await refresh_startup(resources, timeout=0.05)
     assert [resource.value for resource in resources] == ['backup', 'fast']
     assert f'Timed out refreshing {URL} at startup' in caplog.text
@@ -59,7 +59,7 @@ async def test_independent_startup_fetch_can_run_while_first_request_is_blocked(
 
     http.get(URL + '/first', first)
     http.get(URL + '/second', second)
-    resources = [CachedResource(FetchRequest(http.client(), URL + path, int)) for path in ('/first', '/second')]
+    resources = [CachedResource(http.client(), URL + path, int) for path in ('/first', '/second')]
     await refresh_startup(resources, 3)
     assert [resource.value for resource in resources] == [1, 1]
 
@@ -212,7 +212,7 @@ async def test_hung_request_is_abandoned_and_retried(http, monkeypatch, caplog):
 async def test_expired_startup_fetch_cannot_prevent_or_overwrite_runtime_refresh(http, tmp_path, caplog):
     cache = tmp_path / 'value'
     cache.write_text('"backup"')
-    resource = CachedResource(FetchRequest(http.client(), URL, json.loads),
+    resource = CachedResource(http.client(), URL, json.loads,
                               cache_path=cache, clock=Clock())
     release, late_response_returned = asyncio.Event(), asyncio.Event()
 
@@ -245,7 +245,7 @@ async def test_next_refresh_is_due_one_interval_after_fetch_completes(http):
         return httpx.Response(200, text='1')
 
     http.get(URL, respond)
-    resource = CachedResource(FetchRequest(http.client(), URL, int), clock=clock)
+    resource = CachedResource(http.client(), URL, int, clock=clock)
 
     assert await read_at(resource, 0) == 1
     assert await read_at(resource, 189) == 1

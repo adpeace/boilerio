@@ -78,13 +78,13 @@ async def test_scheduler_starts_with_online_schedule_gradients_and_weather(tmp_p
 
     assert controller._schedule_resource.value.target(MONDAY, 1) == 22
     assert zone._gradient_resource.value == [{'delta': 10, 'gradient': 1}]
-    assert zone.weather._resource.value.temperature == 5
+    assert zone.weather.value.temperature == 5
     mqtt.publish.assert_not_called()
 
 
 async def test_scheduler_refreshes_startup_weather_after_twenty_minutes(tmp_path, online):
     controller, _ = await build_controller(online, tmp_path)
-    resource = controller.zone_controllers[0].weather._resource
+    resource = controller.zone_controllers[0].weather
     serve_weather(online, 10)
 
     assert (await read_at(resource, 1199)).temperature == 5
@@ -140,7 +140,7 @@ async def test_schedule_gradients_and_weather_share_one_iteration_deadline(monke
 
     monkeypatch.setattr(controller._schedule_resource, 'get', read_schedule)
     monkeypatch.setattr(zone._gradient_resource, 'get', read_gradients)
-    monkeypatch.setattr(zone.weather, 'get_weather', read_weather)
+    monkeypatch.setattr(zone.weather, 'get', read_weather)
     monkeypatch.setattr(zone, 'report_updated_state', lambda tick: None)
     await controller.iteration(MONDAY, 100)
     assert deadlines == {'schedule': 105, 'gradients': 105, 'weather': 105}
@@ -187,13 +187,13 @@ async def test_sensor_upload_and_heat_demand_continue_while_fetches_are_blocked(
         release.set()
         refreshes = [resource._refresh for resource in (
             controller._schedule_resource, controller.zone_controllers[0]._gradient_resource,
-            controller.zone_controllers[0].weather._resource) if resource._refresh]
+            controller.zone_controllers[0].weather) if resource._refresh]
         await asyncio.gather(*refreshes)
 
 
 async def test_reverting_to_last_ack_while_upload_is_pending_reports_the_reversion(http):
     sensor = SimpleNamespace(reading=SimpleNamespace(temperature=18))
-    weather = Mock(get_weather=AsyncMock(return_value=None))
+    weather = Mock(get=AsyncMock(return_value=None))
     controller = zones.ZoneController(SimpleNamespace(zone_id=1), sensor,
                                       Mock(target=20, is_heating=False), http.client(base_url=URL),
                                       weather, clock=Clock())

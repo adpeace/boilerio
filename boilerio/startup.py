@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .cached_resource import FetchRequest, fetch, write_backup, log_backup_file_age
+from .cached_resource import fetch, write_backup, log_backup_file_age
 from .backend.model import Zone
 from .tempsensor import EmonTHSensor
 
@@ -93,19 +93,20 @@ async def load_configuration(client: httpx.AsyncClient, timeout: float, cache_pa
     """Load a complete online configuration, falling back to the saved snapshot.
 
     Save successful refreshes atomically. Ignore partial or invalid refreshes
-    and leave the snapshot unchanged. Raise ValueError if neither source is valid.
+    and leave the snapshot unchanged. Raise ConfigurationUnavailable if neither
+    source is valid.
     """
     cache_path = Path(cache_path)
     try:
         async with asyncio.timeout(timeout):
             results = await asyncio.gather(
-                fetch(FetchRequest(client, '/system', lambda text: parse_timezone(json.loads(text)))),
-                fetch(FetchRequest(client, '/sensor/', lambda text: parse_sensors(json.loads(text)))),
-                fetch(FetchRequest(client, '/zones', lambda text: parse_zones(json.loads(text)))))
+                fetch(client, '/system', lambda text: parse_timezone(json.loads(text))),
+                fetch(client, '/sensor/', lambda text: parse_sensors(json.loads(text))),
+                fetch(client, '/zones', lambda text: parse_zones(json.loads(text))))
     except TimeoutError:
         logger.warning('Timed out loading online configuration')
     else:
-        if all(result.success for result in results):
+        if all(results):
             try:
                 configuration = Configuration(*(result.value for result in results))
             except ValueError as error:

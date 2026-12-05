@@ -160,7 +160,7 @@ async def test_monitor_posts_gradient_to_backend(monkeypatch, monitor_client):
     posted = asyncio.Event()
     http.post('https://scheduler/zones/7/gradient_measurements',
               lambda request: (posted.set(), httpx.Response(200))[1])
-    monkeypatch.setattr(monitor.weather.Weather, 'latest',
+    monkeypatch.setattr(monitor.weather.CachedResource, 'latest',
                         Mock(return_value=WeatherReading(10, 76, 0, 0)))
     monkeypatch.setattr(monitor.Monitor, 'temperature_update', lambda *args: (10, 2))
     callbacks = {}

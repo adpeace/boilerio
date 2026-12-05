@@ -23,7 +23,7 @@ def http():
 
 def make_weather(reading=WeatherReading(5, 76, 0, 0)):
     weather = MagicMock()
-    weather.get_weather = AsyncMock(return_value=reading)
+    weather.get = AsyncMock(return_value=reading)
     return weather
 
 
@@ -109,24 +109,24 @@ async def test_iteration_reports_changed_estimate_using_one_weather_fetch(http):
     http.post(url + 'reported_state', status_code=200)
     await iterate_at(controller, policy, None, 0)
     assert last_body(http)['time_to_target'] == 18000
-    assert weather.get_weather.call_count == 1
+    assert weather.get.call_count == 1
 
     # A new gradient changes only the estimate, which must trigger a report.
     http.get(url + 'gradients', json=[{'delta': 10, 'gradient': 2}])
     await iterate_at(controller, policy, None, 3600)
     assert len(reports()) == 2
     assert last_body(http)['time_to_target'] == 9000
-    assert weather.get_weather.call_count == 2
+    assert weather.get.call_count == 2
 
     await iterate_at(controller, policy, None, 3601)
     assert len(reports()) == 2
-    assert weather.get_weather.call_count == 3
+    assert weather.get.call_count == 3
 
     thermostat.is_heating = False
     await iterate_at(controller, policy, None, 3602)
     assert len(reports()) == 3
     assert last_body(http)['time_to_target'] is None
-    assert weather.get_weather.call_count == 4
+    assert weather.get.call_count == 4
 
 
 async def test_missing_weather_clears_estimates_and_keeps_thermostat_running(http):

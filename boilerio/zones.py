@@ -7,7 +7,7 @@ import time
 
 import httpx
 
-from .cached_resource import CachedResource, FetchRequest
+from .cached_resource import CachedResource
 from .weather import WeatherReading
 
 logging.basicConfig()
@@ -59,7 +59,7 @@ class ZoneController(object):
         self._next_state_report_attempt = None
         self.gradient_table = []
         self._gradient_resource = CachedResource(
-            FetchRequest(backend, f'/zones/{zone.zone_id}/gradients', parse_gradient_table),
+            backend, f'/zones/{zone.zone_id}/gradients', parse_gradient_table,
             cache_path=gradient_table_cache_path,
             update_interval=gradient_table_update_frequency, clock=clock)
         self.weather = weather
@@ -167,7 +167,7 @@ class ZoneController(object):
         self.thermostat.interval_elapsed(tick)
 
         # Update weather:
-        current_weather = await self.weather.get_weather(fetch_deadline)
+        current_weather = await self.weather.get(fetch_deadline)
         time_to_target = self.get_time_to_target(current_weather)
         self._update_state(
             current_outside_temp=(current_weather.temperature

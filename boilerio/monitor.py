@@ -144,12 +144,12 @@ def main():
 async def run_monitor(conf):
     async with (config.backend_client(conf) as backend,
                 httpx.AsyncClient(timeout=10) as public):
-        weather_obj = weather.Weather(public, conf.get('weather', 'apikey'),
-                                      conf.get('weather', 'location'))
+        outdoor_weather = weather.weather_resource(public, conf.get('weather', 'apikey'),
+                                                   conf.get('weather', 'location'))
         deadline = time.monotonic() + 30
         configuration = await startup.load_configuration(
             backend, 10, Path('/var/lib/boilerio/monitor-configuration'))
-        await refresh_startup([weather_obj._resource], deadline - time.monotonic())
+        await refresh_startup([outdoor_weather], deadline - time.monotonic())
         zones, sensors = configuration.zones, configuration.sensors
 
         uploads = KeyedJobs()
@@ -180,7 +180,7 @@ async def run_monitor(conf):
         mqttc = config.mqtt_client(conf, subscribe)
 
         for zone in zones:
-            zone_monitor = MqttMonitor(weather_obj, post_gradient_fn(zone.zone_id))
+            zone_monitor = MqttMonitor(outdoor_weather, post_gradient_fn(zone.zone_id))
             relay_topic = (conf.get('heating', 'info_basetopic') + '/0x' +
                            format(int(zone.boiler_relay, 0), 'X'))
             add_message_callback(mqttc, sensors[zone.sensor_id].locator,

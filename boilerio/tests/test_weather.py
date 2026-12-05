@@ -16,9 +16,9 @@ READING = weather.WeatherReading(9.42, 76.0, 1546243745, 1546271815)
 
 async def test_weather_parses_reading_and_sends_query_parameters():
     http = FakeHttp()
-    service = weather.Weather(http.client(), 'apikey', 'Girton,GB')
+    service = weather.weather_resource(http.client(), 'apikey', 'Girton,GB')
     http.get(weather.WEATHER_API_ENDPOINT, json=RESPONSE)
-    assert await service.get_weather(time.monotonic() + 5) == READING
+    assert await service.get(time.monotonic() + 5) == READING
     assert dict(http.last_request.url.params) == {
         'q': 'Girton,GB', 'apikey': 'apikey', 'units': 'metric',
     }

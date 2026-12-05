@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import httpx
 
-from .cached_resource import CachedResource, FetchRequest
+from .cached_resource import CachedResource
 
 WEATHER_API_ENDPOINT = 'https://api.openweathermap.org/data/2.5/weather'
 
@@ -38,21 +38,13 @@ def parse_weather(text: str) -> WeatherReading:
     return reading
 
 
-class Weather:
-    """Cached weather observations for a fixed location."""
+def weather_resource(client: httpx.AsyncClient, apikey: str, location: str,
+                     cache_time: timedelta = timedelta(hours=1),
+                     clock=time.monotonic) -> CachedResource[WeatherReading]:
+    """Return cached weather observations for a location.
 
-    def __init__(self, client: httpx.AsyncClient, apikey: str, location: str,
-                 cache_time: timedelta = timedelta(hours=1), clock=time.monotonic):
-        # The client must not carry BoilerIO credentials.
-        self._resource = CachedResource(
-            FetchRequest(client, WEATHER_API_ENDPOINT, parse_weather,
-                         params={'q': location, 'apikey': apikey, 'units': 'metric'}),
-            update_interval=cache_time, clock=clock)
-
-    async def get_weather(self, deadline: float | None = None) -> WeatherReading | None:
-        """Return the latest reading, optionally waiting until the deadline in clock seconds."""
-        return await self._resource.get(deadline)
-
-    def latest(self) -> WeatherReading | None:
-        """Return the cached reading without waiting, refreshing it in the background when due."""
-        return self._resource.latest()
+    The client must not carry BoilerIO credentials.
+    """
+    return CachedResource(client, WEATHER_API_ENDPOINT, parse_weather,
+                          params={'q': location, 'apikey': apikey, 'units': 'metric'},
+                          update_interval=cache_time, clock=clock)

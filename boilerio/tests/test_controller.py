@@ -82,7 +82,7 @@ async def test_offline_schedule_startup_preserves_override_expiry(http, tmp_path
     }))
     zone = Mock(iteration=AsyncMock())
     controller = make_controller(http, [zone], LONDON, schedule_cache_path=cache)
-    controller._schedule_resource.load_backup()
+    await controller._schedule_resource.initialize(0)
     http.get('https://scheduler/api/schedule', status_code=500)
     before = instant(2026, 11, 2, 11, 59, 59)
     await iterate_at(controller, before, 0)
