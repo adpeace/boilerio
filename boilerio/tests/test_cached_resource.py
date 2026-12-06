@@ -1,6 +1,7 @@
 import asyncio
 from datetime import timedelta
 import json
+import os
 from pathlib import Path
 
 import httpx
@@ -132,6 +133,25 @@ async def test_invalid_online_response_uses_valid_disk_cache_without_overwriting
     assert json.loads(cache.read_text()) == {'value': 'backup'}
 
 
+async def test_unchanged_refresh_leaves_backup_file_untouched(http, tmp_path):
+    cache = tmp_path / 'resource'
+    resource = make_resource(http, parser=str, cache_path=cache)
+    http.get(URL, text='same')
+    assert await read_at(resource, 0) == 'same'
+    os.utime(cache, (100, 100))
+    inode = cache.stat().st_ino
+
+    assert await read_at(resource, 60) == 'same'
+    assert http.call_count == 2
+    assert (cache.stat().st_ino, cache.stat().st_mtime) == (inode, 100)
+    assert list(tmp_path.iterdir()) == [cache]
+
+    http.get(URL, text='changed')
+    assert await read_at(resource, 120) == 'changed'
+    assert cache.read_text() == 'changed'
+    assert cache.stat().st_mtime > 100
+
+
 async def test_cache_write_failure_keeps_successful_value_and_normal_refresh(http, tmp_path):
     cache = tmp_path / 'missing-directory' / 'resource'
     resource = make_resource(http, cache_path=cache, update_interval=timedelta(hours=1))
@@ -226,7 +246,7 @@ async def test_expired_startup_fetch_cannot_prevent_or_overwrite_runtime_refresh
     http.get(URL, respond)
     await refresh_startup([resource], 0.05)
     assert resource.value == 'backup'
-    assert 'seconds old' in caplog.text
+    assert 'seconds ago' in caplog.text
 
     assert await resource.get(deadline=1) == 'runtime'
     release.set()

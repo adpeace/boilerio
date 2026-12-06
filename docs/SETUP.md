@@ -795,9 +795,9 @@ epxected.
   or call `GET /sensor/summary` on the API.
 - **Heating continues while the backend is offline.** Make the backend
   unreachable from the Pi and restart the controller. Its log should show
-  `Using backup /var/lib/boilerio/configuration (... seconds old)` along with
-  errors reaching the backend, and heating should continue on the cached
-  schedule.
+  `Using backup /var/lib/boilerio/configuration (last changed ... seconds ago)`
+  along with errors reaching the backend, and heating should continue on the
+  cached schedule.
 - **Everything comes back after a reboot.** Reboot the Pi and check
   `docker compose ps`. The services use `restart: unless-stopped`, so they
   return unless you stopped them by hand. If `danfoss-bridge` is stuck in

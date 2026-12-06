@@ -54,17 +54,26 @@ async def fetch(client: httpx.AsyncClient, url: str, parser: Callable[[str], T],
 
 
 def log_backup_file_age(path: CachePath) -> None:
-    """Log the path and age of a backup in use."""
+    """Log the path of a backup in use and how long ago its content last changed."""
     try:
         age = max(0, time.time() - Path(path).stat().st_mtime)
-        logger.warning('Using backup %s (%.0f seconds old)', path, age)
+        logger.warning('Using backup %s (last changed %.0f seconds ago)', path, age)
     except OSError:
         logger.warning('Using backup %s (age unavailable)', path)
 
 
 def write_backup(path: CachePath, text: str) -> None:
-    """Write text to a backup file atomically."""
+    """Write text to a backup file atomically, unless it already holds that text.
+
+    Skipping unchanged writes spares SD cards from rewriting backups that
+    are refreshed every minute but rarely change.
+    """
     path = Path(path)
+    try:
+        if path.read_text() == text:
+            return
+    except (OSError, UnicodeDecodeError):
+        pass
     pending: Path | None = None
     try:
         with NamedTemporaryFile(mode='w', dir=path.parent, prefix=path.name + '.',
