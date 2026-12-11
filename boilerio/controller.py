@@ -218,7 +218,7 @@ async def build_controller(conf, backend: httpx.AsyncClient, public_http: httpx.
                                                conf.get('weather', 'location'),
                                                cache_time=timedelta(minutes=20), clock=clock)
     configuration = await startup.load_configuration(
-        backend, min(10, startup_timeout), cache_dir / 'configuration')
+        backend, min(10, startup_timeout), cache_dir / 'configuration', clock)
     sensor_updater = update_sensor.TempSensorUpdater(backend)
     for sensor in configuration.sensors.values():
         add_message_callback(mqttc, sensor.locator, sensor.handle_message)

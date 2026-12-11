@@ -1,5 +1,4 @@
 from ..update_sensor import TempSensorUpdater
-from .. import tempsensor
 from ..tempsensor import EmonTHSensor
 import asyncio
 from unittest.mock import MagicMock
@@ -35,10 +34,9 @@ def bodies(http):
     return [json.loads(request.content) for request in http.requests]
 
 
-async def test_unchanged_reports_make_no_api_calls_until_fifteen_minutes(monkeypatch, http, updater):
+async def test_unchanged_reports_make_no_api_calls_until_fifteen_minutes(http, updater):
     tick = [0]
-    monkeypatch.setattr(tempsensor.time, 'monotonic', lambda: tick[0])
-    sensor = EmonTHSensor(5, 'emon_sensors/emonth5')
+    sensor = EmonTHSensor(5, 'emon_sensors/emonth5', clock=lambda: tick[0])
     updater.add_sensor(sensor)
     http.post('http://foo/sensor/5/readings', status_code=200)
 

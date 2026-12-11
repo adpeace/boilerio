@@ -12,8 +12,7 @@ def test_unchanged_sensor_values_refresh_monotonic_freshness(monkeypatch):
     clock.datetime.now.return_value = now
     monkeypatch.setattr(tempsensor, 'datetime', clock)
     ticks = iter([0, 100])
-    monkeypatch.setattr(tempsensor.time, 'monotonic', lambda: next(ticks))
-    sensor = tempsensor.EmonTHSensor(1, 'sensor')
+    sensor = tempsensor.EmonTHSensor(1, 'sensor', clock=lambda: next(ticks))
     callback = Mock()
     sensor.add_callback(callback)
     msg = Mock(topic='sensor', payload='{"temperature":20,"humidity":60}')

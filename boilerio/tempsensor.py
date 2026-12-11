@@ -24,8 +24,9 @@ class SensorReading(object):
 class EmonTHSensor(object):
     """A temperature sensor from OpenEnergyMonitor."""
 
-    def __init__(self, sensor_id, locator):
+    def __init__(self, sensor_id, locator, clock=time.monotonic):
         self.reading = None
+        self._clock = clock
         self.sensor_id = sensor_id
         self.locator = locator
         self._callbacks = []
@@ -62,7 +63,7 @@ class EmonTHSensor(object):
         # Refresh local readings on every report. The updater decides which
         # values need uploading and when unchanged readings need re-reporting.
         self.reading = SensorReading(datetime.datetime.now(datetime.timezone.utc),
-                                     temp, rh, time.monotonic(), voltage)
+                                     temp, rh, self._clock(), voltage)
         logger.debug("Sensor update: %s", str(self.reading))
         for cb in self._callbacks:
             try:

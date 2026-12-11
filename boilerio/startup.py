@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 import json
 import logging
+import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -24,7 +25,7 @@ def parse_timezone(data) -> ZoneInfo:
     return ZoneInfo(data['timezone'])
 
 
-def parse_sensors(data) -> dict[int, EmonTHSensor]:
+def parse_sensors(data, clock=time.monotonic) -> dict[int, EmonTHSensor]:
     if not isinstance(data, list):
         raise ValueError('Expected a list of sensors')
     sensors = {}
@@ -34,7 +35,7 @@ def parse_sensors(data) -> dict[int, EmonTHSensor]:
             raise ValueError('Expected sensor ID and MQTT topic')
         if sensor_id in sensors:
             raise ValueError('Duplicate sensor ID')
-        sensors[sensor_id] = EmonTHSensor(sensor_id, locator)
+        sensors[sensor_id] = EmonTHSensor(sensor_id, locator, clock)
     return sensors
 
 
@@ -71,10 +72,10 @@ class Configuration:
                 raise ValueError(f'Zone {zone.zone_id} references an unavailable sensor {zone.sensor_id}')
 
     @classmethod
-    def from_json(cls, text: str) -> 'Configuration':
+    def from_json(cls, text: str, clock=time.monotonic) -> 'Configuration':
         """Parse a complete configuration snapshot, rejecting invalid data."""
         data = json.loads(text)
-        return cls(parse_timezone(data['system']), parse_sensors(data['sensors']),
+        return cls(parse_timezone(data['system']), parse_sensors(data['sensors'], clock),
                    parse_zones(data['zones']))
 
     def to_json(self) -> str:
@@ -89,7 +90,8 @@ class Configuration:
         })
 
 
-async def load_configuration(client: httpx.AsyncClient, timeout: float, cache_path) -> Configuration:
+async def load_configuration(client: httpx.AsyncClient, timeout: float, cache_path,
+                             clock=time.monotonic) -> Configuration:
     """Load a complete online configuration, falling back to the saved snapshot.
 
     Save successful refreshes atomically. Ignore partial or invalid refreshes
@@ -101,7 +103,7 @@ async def load_configuration(client: httpx.AsyncClient, timeout: float, cache_pa
         async with asyncio.timeout(timeout):
             results = await asyncio.gather(
                 fetch(client, '/system', lambda text: parse_timezone(json.loads(text))),
-                fetch(client, '/sensor/', lambda text: parse_sensors(json.loads(text))),
+                fetch(client, '/sensor/', lambda text: parse_sensors(json.loads(text), clock)),
                 fetch(client, '/zones', lambda text: parse_zones(json.loads(text))))
     except TimeoutError:
         logger.warning('Timed out loading online configuration')
@@ -116,7 +118,7 @@ async def load_configuration(client: httpx.AsyncClient, timeout: float, cache_pa
                 return configuration
 
     try:
-        configuration = Configuration.from_json(cache_path.read_text())
+        configuration = Configuration.from_json(cache_path.read_text(), clock)
     except (OSError, ValueError, KeyError, TypeError) as error:
         logger.warning("Couldn't load configuration snapshot %s: %s", cache_path, error)
     else:
